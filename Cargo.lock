@@ -498,7 +498,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1053,7 +1053,7 @@ dependencies = [
 [[package]]
 name = "nixl-sys"
 version = "1.6.0"
-source = "git+https://github.com/ai-dynamo/nixl?rev=a9f1f7a76f46f0ee78ec7448936d48ca52073fe3#a9f1f7a76f46f0ee78ec7448936d48ca52073fe3"
+source = "git+https://github.com/ai-dynamo/nixl?rev=cf2461e0efd5839a975d325c92c317b827462745#cf2461e0efd5839a975d325c92c317b827462745"
 dependencies = [
  "anyhow",
  "bincode",
@@ -1435,7 +1435,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
