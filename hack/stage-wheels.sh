@@ -58,6 +58,9 @@ LITH_VERSION=${LITH_VERSION:-v1.18.1}
 mkdir -p "$W/tools" || fail tools
 curl -fsSL "https://s3.amazonaws.com/mountpoint-s3-release/latest/x86_64/mount-s3.deb" -o "$W/tools/mount-s3.deb" || fail mount-s3
 curl -fsSL "https://github.com/scttfrdmn/lith/releases/download/$LITH_VERSION/lith_linux_amd64" -o "$W/tools/lith" || fail lith
+# Path D's nvidia-fs (Lustre GDS needs >= 2.29.4 on kernel 7.0; bench/paths/D/run.sh builds it).
+NVFS_VERSION=${NVFS_VERSION:-v2.31.5}
+curl -fsSL "https://github.com/NVIDIA/gds-nvidia-fs/archive/refs/tags/$NVFS_VERSION.tar.gz" -o "$W/tools/gds-nvidia-fs.tar.gz" || fail nvidia-fs
 (cd "$W/tools" && apt-get download -qq fuse3 libfuse3-3 libfuse2t64 2>/dev/null || apt-get download -qq fuse3 libfuse3-3 libfuse2) || fail "fuse debs"
 log "tools: $(ls "$W/tools" | tr '\n' ' ')"
 

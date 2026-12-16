@@ -31,7 +31,7 @@ def main():
            "env_CUFILE_ENV_PATH_JSON": os.environ.get("CUFILE_ENV_PATH_JSON")}
 
     def compat():
-        v = d.compat_mode()
+        v = d.get("compat_mode")  # KvikIO 26.10: kvikio.defaults.get(<name>); there is no compat_mode()
         name = getattr(v, "name", None)  # CompatMode enum (newer) or bool (older)
         if name is not None:
             return name.upper()
@@ -41,10 +41,11 @@ def main():
     def gds_available():
         cd = kvikio.cufile_driver
         props = getattr(cd, "properties", None)
-        if props is not None and hasattr(props, "is_gds_available"):
-            return bool(props.is_gds_available)
-        return bool(cd.get("is_gds_available"))
+        if hasattr(cd, "get"):
+            return bool(cd.get("is_gds_available"))  # the documented form
+        return bool(props.is_gds_available)
     out["gds_available"] = probe(gds_available)
+    out["allow_compat_mode"] = probe(lambda: kvikio.cufile_driver.get("allow_compat_mode"))
 
     # one file under the mount, opened the way gpuload.py opens it
     sample = None
@@ -56,9 +57,8 @@ def main():
     if sample:
         def handle():
             f = kvikio.CuFile(sample, "r")
-            try:
-                fn = getattr(f, "is_compat_mode_preferred", None)
-                return {"compat_mode_preferred": fn() if fn else "unknown"}
+            try:  # CuFile has no is_compat_mode_preferred in 26.10; the defaults module does
+                return {"compat_mode_preferred": d.is_compat_mode_preferred()}
             finally:
                 f.close()
         out["handle"] = probe(handle)
