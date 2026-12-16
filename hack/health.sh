@@ -5,9 +5,12 @@
 # it reaches MIN_GBPS and the proxy's EFA write-error counter did not move. A degraded pair once
 # produced a full ladder of plausible-looking rows at 13.6 Gb/s; this stops that before it starts.
 # With ALL_RAILS=1 it also fails unless every EFA device on the proxy carried writes (G2,
-# multi-card proxies).
+# multi-card proxies). It also fails when the probe saw any EFA retransmit or retransmit timeout on
+# the proxy (#114): both degraded pairs in G2 showed them during this probe (5/1 and 2/1, one of them
+# passing the rate floor at 194 Gb/s and then running at ~23 Gb/s under load), and no healthy pair
+# did (0/0 in all 9 probes). ALLOW_RETRANS=1 reports them without failing.
 #
-#   ADIT_SPAWN=... [ALL_RAILS=1] bash hack/health.sh <client-box> <proxy-box> <client-ip> [min_gbps=180]
+#   ADIT_SPAWN=... [ALL_RAILS=1] [ALLOW_RETRANS=1] bash hack/health.sh <client-box> <proxy-box> <client-ip> [min_gbps=180]
 set +e
 set -uo pipefail
 echo "opts=$-"
@@ -16,6 +19,8 @@ line=$(bash "$(dirname "$0")/wseries.sh" "$CLIENT" "$PROXY" "$CIP" 1 0 4096 32 h
 echo "health: $line"
 gbps=$(cut -d, -f7 <<<"$line")
 werr=$(cut -d, -f9 <<<"$line")
+retr=$(cut -d, -f10 <<<"$line")
+rto=$(cut -d, -f11 <<<"$line")
 verdict=$(cut -d, -f12 <<<"$line")
 rails=$(cut -d, -f13 <<<"$line")
 if [[ ${ALL_RAILS-0} == 1 && ( -z $rails || ${rails%/*} != "${rails#*/}" ) ]]; then
@@ -26,4 +31,8 @@ if [[ -z $gbps || $verdict != PASS || ${werr:-1} != 0 ]] || ! awk -v g="$gbps" -
     echo "HEALTH FAIL: gbps=${gbps:-none} (min $MIN) wr_err_delta=${werr:-?} verdict=${verdict:-none}"
     exit 1
 fi
-echo "HEALTH OK: gbps=$gbps rails=${rails:-?}"
+if [[ ${ALLOW_RETRANS-0} != 1 && ( ${retr:-1} != 0 || ${rto:-1} != 0 ) ]]; then
+    echo "HEALTH FAIL: gbps=$gbps retrans_pkts_delta=${retr:-?} retrans_timeouts_delta=${rto:-?}: a healthy pair shows 0/0 (#114)"
+    exit 1
+fi
+echo "HEALTH OK: gbps=$gbps rails=${rails:-?} retrans=${retr:-?}/${rto:-?}"
