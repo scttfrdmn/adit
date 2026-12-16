@@ -8,7 +8,9 @@
 - **Oracle:** `hack/manifest-s3.py --bucket 1000genomes --keys bench/workloads/R4/keys.txt` builds
   the manifest. These objects have no stored S3 checksum, so the download is the reference (design
   #1).
-- **GPU consumer and workload check** (`kmer.py`, still to be written):
+- **GPU consumer and workload check** (`kmer.py`; the CPU reference, `kmer_ref.py`, is checked
+  against a brute-force k-mer count and against the BAI on a real prefix; the GPU path has not run
+  yet):
   1. split the BGZF blocks on the GPU;
   2. inflate them with nvCOMP's batched deflate;
   3. walk the BAM records and extract the 4-bit packed sequences;
@@ -16,3 +18,11 @@
 
   The histogram must be identical across paths, and identical to a pysam CPU reference
   (`kmer_ref.py`) on a slice.
+
+## Validation (#137, step 8)
+
+On a GPU box, with a prefix of a real BAM and its BAI:
+- **Slice:** `kmer.py pre.bam --blocks 2000` must print the same `records`, `kmers` and
+  `bins_sha256` as `kmer_ref.py pre.bam --blocks 2000`.
+- **Full file:** with `--bai` (parallel segments) and without it (one walk per batch), the output
+  must be identical.
