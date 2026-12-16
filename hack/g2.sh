@@ -374,18 +374,30 @@ step_idle98() {
     local arm=${IDLE98_ARM:-G2P01} L=${IDLE98_LONG_S:-420} S=${IDLE98_SHORT_S:-180} n=0 p
     local upto=${IDLE98_UPTO:-7} tag=${IDLE98_TAG-}
     on "$CLIENT" "sudo sysctl -qw kernel.core_pattern=/var/tmp/core.%e.%p.%t; sudo dmesg | wc -l >/tmp/i98-dmesg0" >/dev/null
+    # #98 captures (ai-dynamo/nixl#2505), per arm: the client's and the proxies' RDMA queue pairs
+    # (`rdma res show qp`; the client's sampled every 2 s while the arm runs, since its QPs exist only
+    # then), and EFA provider logs at warn on the client (FI_LOG_PROV=efa); the proxies get
+    # FI_LOG_LEVEL=warn FI_LOG_PROV=efa through start_proxies' wrap. They test whether a failing
+    # arm's client reuses a departed client's QP numbers.
     i98_arm() {
         ((n < upto)) || return 0
         n=$((n + 1))
         log "idle98: $1 ($arm)"
-        client_run "idle98$tag-$n-$1" "PLAN=/tmp/t2-256-plan.jsonl PROXIES=$URLS ARMS=$arm CYCLES=1 CYCLE_BASE=$((n - 1)) CORES=1 FI_LOG_LEVEL=warn DEVICES=$DEVS BUF_GIB=$BUF_GIB E_CONCURRENCY=$E_CONCURRENCY OUT=/tmp/g2-idle98$tag.csv bash bench/paths/interleave.sh T2-256"
+        on "$CLIENT" "bgrun -o /tmp/i98$tag-qp-$n.txt bash -c 'while :; do echo \"# \$(date -u +%FT%T.%NZ)\"; rdma res show qp 2>&1; sleep 2; done'" >/dev/null
+        for p in "${PROXIES[@]}"; do
+            on "$p" "echo '# '\$(date -u +%FT%TZ) before arm $n; rdma res show qp 2>&1" >>"$OUT/idle98$tag-proxy-qp-$n.txt"
+        done
+        client_run "idle98$tag-$n-$1" "PLAN=/tmp/t2-256-plan.jsonl PROXIES=$URLS ARMS=$arm CYCLES=1 CYCLE_BASE=$((n - 1)) CORES=1 FI_LOG_LEVEL=warn FI_LOG_PROV=efa DEVICES=$DEVS BUF_GIB=$BUF_GIB E_CONCURRENCY=$E_CONCURRENCY OUT=/tmp/g2-idle98$tag.csv bash bench/paths/interleave.sh T2-256"
+        # The bracket keeps this pattern from matching its own command line (spawn connect's shell).
+        on "$CLIENT" "pkill -f '[r]dma res show qp'; true" >/dev/null
     }
     i98_idle() { ((n < upto)) || return 0; log "idle98: idle ${1}s"; sleep "$1"; }
-    start_proxies "$PROXY_ARGS" "i98a$tag"
+    start_proxies "$PROXY_ARGS" "i98a$tag" "FI_LOG_LEVEL=warn FI_LOG_PROV=efa"
     i98_arm serve0; i98_idle "$L"; i98_arm A1-served-idle; i98_arm control; i98_idle "$L"; i98_arm A2-served-idle
-    ((n < upto)) && start_proxies "$PROXY_ARGS" "i98b$tag"
+    ((n < upto)) && start_proxies "$PROXY_ARGS" "i98b$tag" "FI_LOG_LEVEL=warn FI_LOG_PROV=efa"
     i98_idle "$L"; i98_arm B-unserved-idle
     i98_arm serve1; i98_idle "$S"; i98_arm C-served-short
+    on "$CLIENT" "for f in /tmp/i98$tag-qp-*.txt; do echo \"== \$f\"; cat \"\$f\"; done" >"$OUT/idle98$tag-client-qp.txt"
     for p in "${PROXIES[@]}"; do
         on "$p" "sed 's/\x1b\[[0-9;]*m//g' /tmp/proxy-i98a$tag.out /tmp/proxy-i98b$tag.out 2>/dev/null | grep -E 'WARN|ERROR' | head -100" | sed "s/^/$p: /"
     done >"$OUT/idle98$tag-proxy-warn.txt"

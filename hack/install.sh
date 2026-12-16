@@ -218,6 +218,11 @@ if [[ $ROLE == client && -n $ADIT_SRC_S3 ]] && ! done_ pathtools; then
         log "offline: path tools from $WH"
         rm -rf /opt/adit-wheels && aws s3 cp --recursive --only-show-errors "$WH" /opt/adit-wheels --region "$ADIT_SRC_REGION" || fail "wheelhouse fetch"
         command -v s5cmd >/dev/null || install -m 755 /opt/adit-wheels/s5cmd /usr/local/bin/s5cmd || fail s5cmd
+        # Path C's file systems (staged by stage-wheels.sh under tools/), when present.
+        if [[ -d /opt/adit-wheels/tools ]]; then
+            dpkg -i /opt/adit-wheels/tools/*.deb >/dev/null 2>&1 || apt-get install -y -qq --no-download -f >/dev/null 2>&1 || fail "path C tools (dpkg)"
+            command -v lith >/dev/null || install -m 755 /opt/adit-wheels/tools/lith /usr/local/bin/lith || fail lith
+        fi
         python3 -m venv /opt/adit-venv || fail venv
         /opt/adit-venv/bin/pip install -q --no-index --find-links /opt/adit-wheels -r /opt/adit-wheels/requirements.txt || fail "pip (wheelhouse)"
         chown -R "$ADIT_USER" /opt/adit-venv
@@ -238,6 +243,10 @@ elif [[ $ROLE == client ]] && ! done_ pathtools; then
     $V install -q "kvikio-cu${cu}" || $V install -q kvikio-cu12 || fail kvikio
     $V install -q torch --index-url "https://download.pytorch.org/whl/cu${cu}0" || $V install -q torch || fail torch
     $V install -q s3torchconnector || fail s3torchconnector
+    # Path F (#121): NIXL's OBJ (S3) plugin as published, at the release adit pins (NIXL_REF = v1.6.0).
+    $V install -q "nixl-cu${cu}==1.6.0" || fail "nixl-cu${cu} (path F)"
+    # R4's GPU consumer (bench/workloads/R4/kmer.py): nvCOMP's batched deflate.
+    $V install -q "nvidia-libnvcomp-cu${cu}" || fail "nvidia-libnvcomp-cu${cu} (R4)"
     chown -R "$ADIT_USER" /opt/adit-venv
     mark pathtools
 fi
@@ -279,6 +288,25 @@ if [[ $ROLE == client ]] && done_ pathtools; then
     rm -rf /tmp/adit-wheels
     sudo -u "$ADIT_USER" -H bash -c "cd $SRC/adit/crates/adit-py && NIXL_PREFIX=$NIXL_PREFIX NIXL_NO_STUBS_FALLBACK=1 CARGO_NET_OFFLINE=$offline PATH=\$HOME/.cargo/bin:\$PATH /opt/adit-venv/bin/maturin build -q --release --auditwheel skip -o /tmp/adit-wheels" || fail "adit-py build"
     /opt/adit-venv/bin/pip install -q --force-reinstall /tmp/adit-wheels/adit-*.whl || fail "adit-py install"
+    # R1 (#137): vLLM pins its own torch, so it gets its own venv (/opt/r1-venv) from its own
+    # wheelhouse (hack/stage-wheels.sh with R1=1: wheels-r1-py<XY>-cu<N>), with adit-py and the
+    # adit_vllm plugin (bench/workloads/R1/adit_vllm, entry point vllm.general_plugins) in it.
+    if [[ -n $ADIT_SRC_S3 ]]; then
+        cu=$(nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9]*\)\..*/\1/p')
+        py=$(python3 -c 'import sys; print("%d%d" % sys.version_info[:2])')
+        R1WH=${ADIT_R1_WHEELS_S3:-${ADIT_SRC_S3%/*}/wheels-r1-py$py-cu$cu}
+        if aws s3 ls "$R1WH/requirements.txt" --region "$ADIT_SRC_REGION" >/dev/null 2>&1; then
+            rm -rf /opt/r1-wheels && aws s3 cp --recursive --only-show-errors "$R1WH" /opt/r1-wheels --region "$ADIT_SRC_REGION" || fail "R1 wheelhouse fetch"
+            python3 -m venv /opt/r1-venv || fail "R1 venv"
+            /opt/r1-venv/bin/pip install -q --no-index --find-links /opt/r1-wheels -r /opt/r1-wheels/requirements.txt || fail "pip (R1 wheelhouse)"
+            /opt/r1-venv/bin/pip install -q --force-reinstall --no-deps /tmp/adit-wheels/adit-*.whl || fail "adit-py (R1 venv)"
+            /opt/r1-venv/bin/pip install -q --no-index --no-build-isolation --no-deps "$SRC/adit/bench/workloads/R1/adit_vllm" || fail "adit_vllm (R1 venv)"
+            chown -R "$ADIT_USER" /opt/r1-venv
+            log "R1 venv: vllm $(/opt/r1-venv/bin/python -c 'import vllm; print(vllm.__version__)' 2>/dev/null)"
+        else
+            log "no R1 wheelhouse at $R1WH: R1 unavailable on this box"
+        fi
+    fi
 fi
 for b in adit-proxy adit-nixl-probe-init adit-get adit-load adit-nixl-probe-target adit-fetch-bench; do
     [[ -x $SRC/adit/target/release/$b ]] && ln -sf "$SRC/adit/target/release/$b" /usr/local/bin/$b
