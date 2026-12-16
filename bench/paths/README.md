@@ -9,6 +9,7 @@ One runner per path, one contract, one results schema (`bench/schema/paths.csv`)
 | C | FUSE mount + cuFile compatibility mode (lith, Mountpoint) | `C/run.sh` (scaffold, not yet run: [C/README.md](C/README.md)) |
 | D | FSx for Lustre DRA + GDS | `D/run.sh` (scaffold, not yet run: [D/README.md](D/README.md)) |
 | E | adit: proxy fleet, NIXL RDMA write into registered HBM | `E/run.sh` |
+| F | NIXL's OBJ (S3) plugin on the GPU host, from the published `nixl-cu13` wheel: S3 → pinned host buffer → GPU | `F/run.sh` (not yet run: [F/README.md](F/README.md)) |
 
 ## Contract
 
