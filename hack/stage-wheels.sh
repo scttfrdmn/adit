@@ -39,6 +39,8 @@ $V install -q "kvikio-cu${cu}" || $V install -q kvikio-cu12 || fail kvikio
 TORCH_INDEX=https://download.pytorch.org/whl/cu${cu}0
 $V install -q torch --index-url "$TORCH_INDEX" || $V install -q torch || fail torch
 $V install -q s3torchconnector || fail s3torchconnector
+# Path F (#121): NIXL's OBJ (S3) plugin as published, at the release adit pins (NIXL_REF = v1.6.0).
+$V install -q "nixl-cu${cu}==1.6.0" || fail "nixl-cu${cu} (path F)"
 $V freeze --all | grep -vE '^pip==' >"$W/requirements.txt" || fail freeze
 log "$(wc -l <"$W/requirements.txt") packages"
 
@@ -63,6 +65,7 @@ python3 -m venv /tmp/whcheck || fail "check venv"
 # Imports are logged, not required: on a box without a GPU driver loaded a CUDA library may refuse.
 /tmp/whcheck/bin/python -c 'import cupy, kvikio, torch, s3torchconnector, maturin; print("imports ok: torch", torch.__version__, "kvikio", kvikio.__version__, "cupy", cupy.__version__)' ||
     log "WARNING: import check failed on this box (no GPU driver?); the install check passed"
+/tmp/whcheck/bin/python -c "import nixl_cu${cu}._api" || log "WARNING: nixl_cu${cu} import failed on this box; the install check passed"
 
 aws s3 cp --recursive --only-show-errors "$W" "$DEST/" --region "$REGION" || fail upload
 log "staged $(du -sh "$W" | cut -f1) in $(ls "$W" | wc -l) files -> $DEST"
