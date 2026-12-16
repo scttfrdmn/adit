@@ -53,6 +53,13 @@ arch_go() { case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac; }
 # release bucket (the same URL lith's hack/devbox.sh uses, per-arch).
 LITH_VERSION=${LITH_VERSION:-v1.18.1}
 install_tools() {
+    # Offline boxes (no internet route): hack/install.sh installs these from the staged wheelhouse
+    # (tools/, by hack/stage-wheels.sh); use that copy when it is there.
+    local T=/opt/adit-wheels/tools
+    if [[ -d $T ]]; then
+        command -v mount-s3 >/dev/null 2>&1 || sudo dpkg -i "$T"/*.deb >/dev/null || { log "mount-s3 install (staged) failed"; return 1; }
+        command -v lith >/dev/null 2>&1 || sudo install -m 755 "$T/lith" /usr/local/bin/lith || { log "lith install (staged) failed"; return 1; }
+    fi
     if ! command -v lith >/dev/null 2>&1; then
         log "installing lith $LITH_VERSION (linux_$(arch_go))"
         curl -fsSL "https://github.com/scttfrdmn/lith/releases/download/$LITH_VERSION/lith_linux_$(arch_go)" -o /tmp/lith \

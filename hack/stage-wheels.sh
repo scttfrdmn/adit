@@ -5,7 +5,8 @@
 # a box booted from the client AMI that does have one (any small x86 instance; no GPU needed), it
 # installs the same packages as hack/install.sh's pathtools stage into a scratch venv, downloads
 # exactly those versions as wheels, checks that a fresh venv installs them with --no-index and
-# imports them, and uploads the wheelhouse, its requirements.txt and s5cmd to
+# imports them, and uploads the wheelhouse, its requirements.txt, s5cmd and path C's tools
+# (mount-s3, lith, fuse3 .debs, under tools/) to
 # s3://$BUCKET/adit/src/wheels-py<XY>-cu<N>/, where install.sh looks for it offline.
 #
 #   BUCKET=scttfrdmn-lith-bench REGION=us-east-1 bash hack/stage-wheels.sh
@@ -38,6 +39,8 @@ $V install -q "kvikio-cu${cu}" || $V install -q kvikio-cu12 || fail kvikio
 TORCH_INDEX=https://download.pytorch.org/whl/cu${cu}0
 $V install -q torch --index-url "$TORCH_INDEX" || $V install -q torch || fail torch
 $V install -q s3torchconnector || fail s3torchconnector
+# Path F (#121): NIXL's OBJ (S3) plugin as published, at the release adit pins (NIXL_REF = v1.6.0).
+$V install -q "nixl-cu${cu}==1.6.0" || fail "nixl-cu${cu} (path F)"
 $V freeze --all | grep -vE '^pip==' >"$W/requirements.txt" || fail freeze
 log "$(wc -l <"$W/requirements.txt") packages"
 
@@ -47,12 +50,22 @@ $V wheel -q --no-deps -w "$W" -r "$W/requirements.txt" --extra-index-url "$TORCH
 v=2.3.0
 curl -fsSL "https://github.com/peak/s5cmd/releases/download/v$v/s5cmd_${v}_Linux-64bit.tar.gz" | tar xz -C "$W" s5cmd || fail s5cmd
 
+# Path C's file systems (#137): Mountpoint for Amazon S3, lith (static binary) and the fuse3 packages
+# they need, as files under tools/ for install.sh to install offline.
+LITH_VERSION=${LITH_VERSION:-v1.18.1}
+mkdir -p "$W/tools" || fail tools
+curl -fsSL "https://s3.amazonaws.com/mountpoint-s3-release/latest/x86_64/mount-s3.deb" -o "$W/tools/mount-s3.deb" || fail mount-s3
+curl -fsSL "https://github.com/scttfrdmn/lith/releases/download/$LITH_VERSION/lith_linux_amd64" -o "$W/tools/lith" || fail lith
+(cd "$W/tools" && apt-get download -qq fuse3 libfuse3-3 libfuse2t64 2>/dev/null || apt-get download -qq fuse3 libfuse3-3 libfuse2) || fail "fuse debs"
+log "tools: $(ls "$W/tools" | tr '\n' ' ')"
+
 # A fresh venv must install from the wheelhouse alone and import every tool.
 python3 -m venv /tmp/whcheck || fail "check venv"
 /tmp/whcheck/bin/pip install -q --no-index --find-links "$W" -r "$W/requirements.txt" || fail "offline install check"
 # Imports are logged, not required: on a box without a GPU driver loaded a CUDA library may refuse.
 /tmp/whcheck/bin/python -c 'import cupy, kvikio, torch, s3torchconnector, maturin; print("imports ok: torch", torch.__version__, "kvikio", kvikio.__version__, "cupy", cupy.__version__)' ||
     log "WARNING: import check failed on this box (no GPU driver?); the install check passed"
+/tmp/whcheck/bin/python -c "import nixl_cu${cu}._api" || log "WARNING: nixl_cu${cu} import failed on this box; the install check passed"
 
 aws s3 cp --recursive --only-show-errors "$W" "$DEST/" --region "$REGION" || fail upload
 log "staged $(du -sh "$W" | cut -f1) in $(ls "$W" | wc -l) files -> $DEST"

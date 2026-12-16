@@ -218,6 +218,11 @@ if [[ $ROLE == client && -n $ADIT_SRC_S3 ]] && ! done_ pathtools; then
         log "offline: path tools from $WH"
         rm -rf /opt/adit-wheels && aws s3 cp --recursive --only-show-errors "$WH" /opt/adit-wheels --region "$ADIT_SRC_REGION" || fail "wheelhouse fetch"
         command -v s5cmd >/dev/null || install -m 755 /opt/adit-wheels/s5cmd /usr/local/bin/s5cmd || fail s5cmd
+        # Path C's file systems (staged by stage-wheels.sh under tools/), when present.
+        if [[ -d /opt/adit-wheels/tools ]]; then
+            dpkg -i /opt/adit-wheels/tools/*.deb >/dev/null 2>&1 || apt-get install -y -qq --no-download -f >/dev/null 2>&1 || fail "path C tools (dpkg)"
+            command -v lith >/dev/null || install -m 755 /opt/adit-wheels/tools/lith /usr/local/bin/lith || fail lith
+        fi
         python3 -m venv /opt/adit-venv || fail venv
         /opt/adit-venv/bin/pip install -q --no-index --find-links /opt/adit-wheels -r /opt/adit-wheels/requirements.txt || fail "pip (wheelhouse)"
         chown -R "$ADIT_USER" /opt/adit-venv
@@ -238,6 +243,8 @@ elif [[ $ROLE == client ]] && ! done_ pathtools; then
     $V install -q "kvikio-cu${cu}" || $V install -q kvikio-cu12 || fail kvikio
     $V install -q torch --index-url "https://download.pytorch.org/whl/cu${cu}0" || $V install -q torch || fail torch
     $V install -q s3torchconnector || fail s3torchconnector
+    # Path F (#121): NIXL's OBJ (S3) plugin as published, at the release adit pins (NIXL_REF = v1.6.0).
+    $V install -q "nixl-cu${cu}==1.6.0" || fail "nixl-cu${cu} (path F)"
     chown -R "$ADIT_USER" /opt/adit-venv
     mark pathtools
 fi
