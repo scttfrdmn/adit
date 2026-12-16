@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`hack/g2.sh idle98` captures what ai-dynamo/nixl#2505 asked for (#98).** It records the client's RDMA queue pairs every 2 s during each arm, and the proxies' queue pairs before each arm (`rdma res show qp`), into `idle98<tag>-client-qp.txt` and `idle98<tag>-proxy-qp-<n>.txt`. It also turns on EFA provider logs at warn (`FI_LOG_PROV=efa`) on the client and the proxies. Together they test whether a failing arm's client reuses a departed client's QP numbers.
 - **Path C runs offline (#137).** `hack/stage-wheels.sh` also stages Mountpoint for Amazon S3, lith and the fuse3 packages under the wheelhouse's `tools/`. `hack/install.sh` installs them on an offline client, and `bench/paths/C/run.sh`'s `INSTALL=1` uses that copy when it is there.
 - **`hack/health.sh` fails a pair whose probe saw any EFA retransmit or retransmit timeout (#114).** Both degraded pairs in G2 showed them in the probe (5/1 and 2/1); one passed the 180 Gb/s floor at 194 Gb/s and then ran at about 23 Gb/s under load. No healthy probe did (0/0 in 9). `ALLOW_RETRANS=1` reports without failing.
 - **`hack/g2.sh`'s `plans` step skips a workload whose manifest has expired from the bench bucket and logs it,** instead of exiting 1 (#115). **`idle98` takes `IDLE98_UPTO`** (stop after that many arms; a recycle-off control needs only serve0 and A1) **and `IDLE98_TAG`** (suffixes its output files, so two idle98 runs in one session keep separate outputs) (#117).
