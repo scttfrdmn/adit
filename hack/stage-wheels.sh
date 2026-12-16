@@ -41,6 +41,8 @@ $V install -q torch --index-url "$TORCH_INDEX" || $V install -q torch || fail to
 $V install -q s3torchconnector || fail s3torchconnector
 # Path F (#121): NIXL's OBJ (S3) plugin as published, at the release adit pins (NIXL_REF = v1.6.0).
 $V install -q "nixl-cu${cu}==1.6.0" || fail "nixl-cu${cu} (path F)"
+# R4's GPU consumer (bench/workloads/R4/kmer.py): nvCOMP's batched deflate.
+$V install -q "nvidia-libnvcomp-cu${cu}" || fail "nvidia-libnvcomp-cu${cu} (R4)"
 $V freeze --all | grep -vE '^pip==' >"$W/requirements.txt" || fail freeze
 log "$(wc -l <"$W/requirements.txt") packages"
 
