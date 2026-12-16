@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""R1: model weight load into vLLM (Qwen2.5-72B-Instruct at TP=8 for R1a), one path per process.
+
+Each run times `LLM(...)` construction to the first generated token. It then reads the weight
+checksums back from every rank (collective_rpc("compute_weight_checksums"); the oracle, compared
+with --ref, a checksums file from a reference load). It writes one row in bench/schema/paths.csv
+order, plus a JSON sidecar with the per-rank checksums and the loader's stats.
+
+    python3 bench/workloads/R1/run.py --path E --cfg /opt/r1/qwen72b-cfg --plan plan.jsonl \\
+        --proxies http://10.0.0.5:8480,... [--slice rows] --out r1.csv [--ref ref-checksums.json]
+    python3 bench/workloads/R1/run.py --path B --cfg DIR --weights s3://bucket/prefix [--runai-concurrency 16] ...
+    python3 bench/workloads/R1/run.py --path A --cfg DIR_WITH_WEIGHTS [--load-format instanttensor] ...
+
+--check logprobs runs the behavioural check instead: VLLM_BATCH_INVARIANT=1, fixed prompts, greedy,
+64 tokens with logprobs. It is a separate run from the timed one, because batch invariance changes
+kernels and turns off torch.compile on Hopper.
+"""
+import argparse
+import csv
+import hashlib
+import json
+import os
+import resource
+import sys
+import time
+
+PROMPTS = ["The three laws of thermodynamics are", "In 1000 Genomes data, a BAM file stores",
+           "Write a haiku about moving bytes into GPU memory:"]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--path", required=True, help="path letter for the row (A B C D E F)")
+    ap.add_argument("--cfg", required=True, help="local dir with config.json and tokenizer (and the weights for A/C/D)")
+    ap.add_argument("--weights", help="s3://… weights location (path B: runai_streamer)")
+    ap.add_argument("--load-format", help="vLLM load format (default by path: E adit, B runai_streamer, else safetensors)")
+    ap.add_argument("--plan", help="path E: presigned plan JSONL of the shards")
+    ap.add_argument("--proxies", help="path E: comma-separated proxy URLs")
+    ap.add_argument("--slice", default="whole", choices=["whole", "rows"])
+    ap.add_argument("--inflight", type=int, default=32)
+    ap.add_argument("--runai-concurrency", type=int, default=16)
+    ap.add_argument("--tp", type=int, default=8)
+    ap.add_argument("--check", choices=["none", "logprobs"], default="none")
+    ap.add_argument("--ref", help="reference checksums JSON (from a safetensors load) for the oracle")
+    ap.add_argument("--workload", default="R1a")
+    ap.add_argument("--meta", action="append", default=[], help="k=v fixed columns")
+    ap.add_argument("--schema", default="bench/schema/paths.csv")
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    if a.check == "logprobs":
+        os.environ["VLLM_BATCH_INVARIANT"] = "1"
+
+    from vllm import LLM, SamplingParams
+
+    fmt = a.load_format or {"E": "adit", "B": "runai_streamer"}.get(a.path, "safetensors")
+    kw = dict(model=a.cfg, tensor_parallel_size=a.tp, load_format=fmt, enable_prefix_caching=False)
+    extra = {}
+    if fmt == "adit":
+        extra = {"plan": a.plan, "proxies": a.proxies.split(","), "slice": a.slice, "inflight": a.inflight}
+    elif fmt.startswith("runai_streamer"):
+        extra = {"distributed": True, "concurrency": a.runai_concurrency}
+        kw["model_weights"] = a.weights
+    if extra:
+        kw["model_loader_extra_config"] = extra
+
+    import adit  # host-wide counters (the same Window the other runners use): vLLM's workers are separate processes
+    win = adit.Window("")
+    r0, t0 = resource.getrusage(resource.RUSAGE_SELF), time.monotonic()
+    llm = LLM(**kw)
+    t_init = time.monotonic() - t0
+    out = llm.generate([PROMPTS[0]], SamplingParams(temperature=0.0, max_tokens=1))
+    t_first = time.monotonic() - t0
+    r1 = resource.getrusage(resource.RUSAGE_SELF)
+    m = win.stop()
+    side = {"path": a.path, "load_format": fmt, "extra": extra, "init_s": round(t_init, 3), "first_token_s": round(t_first, 3),
+            "first_token": out[0].outputs[0].text}
+
+    sums = llm.collective_rpc("compute_weight_checksums")
+    side["checksums"] = sums
+    oracle = "unchecked"
+    if a.ref:
+        ref = json.load(open(a.ref))["checksums"]
+        oracle = "ok" if json.dumps(ref, sort_keys=True) == json.dumps(sums, sort_keys=True) else "MISMATCH"
+    if a.check == "logprobs":
+        g = llm.generate(PROMPTS, SamplingParams(temperature=0.0, max_tokens=64, logprobs=20))
+        side["logprobs"] = [[{str(t): lp.logprob for t, lp in step.items()} for step in o.outputs[0].logprobs] for o in g]
+        side["tokens"] = [list(o.outputs[0].token_ids) for o in g]
+        side["logprobs_sha256"] = hashlib.sha256(json.dumps(side["logprobs"], sort_keys=True).encode()).hexdigest()
+
+    with open(a.out + ".json", "a") as f:
+        f.write(json.dumps(side) + "\n")
+    cols = [c for c in open(a.schema).read().splitlines() if c and not c.startswith("#")][0].split(",")
+    row = {c: "" for c in cols}
+    for kv in a.meta:
+        k, v = kv.split("=", 1)
+        row[k] = v
+    row.update({"path": a.path, "workload": a.workload, "run": 1, "wall_s": f"{t_first:.3f}",
+                "host_cpu_s": f"{m['host_cpu_s']:.2f}" if m["host_cpu_s"] is not None else "unavailable",
+                "proc_cpu_s": f"{(r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime):.2f}",
+                "host_mem_read_bytes": m["host_mem_read_bytes"] if m["host_mem_read_bytes"] is not None else "unavailable",
+                "host_mem_write_bytes": m["host_mem_write_bytes"] if m["host_mem_write_bytes"] is not None else "unavailable",
+                "efa_rx_bytes": m["efa_rx_bytes"] if m["efa_rx_bytes"] is not None else 0,
+                "oracle": oracle if a.check == "none" else f"{oracle};logprobs={side['logprobs_sha256'][:16]}",
+                "config": f"load_format={fmt};tp={a.tp};" + ";".join(f"{k}={v}" for k, v in extra.items() if k != "proxies"),
+                "notes": f"init_s={t_init:.3f}; first_token_s={t_first:.3f}; host_cpu_s is host-wide over load to first token (includes vLLM workers, startup and compile); proc_cpu_s is the driver only"})
+    new = not os.path.exists(a.out)
+    with open(a.out, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        if new:
+            w.writeheader()
+        w.writerow(row)
+    print(json.dumps({k: side[k] for k in ("path", "load_format", "init_s", "first_token_s")} | {"oracle": oracle}))
+    return 0 if oracle in ("ok", "unchecked") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
