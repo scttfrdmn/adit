@@ -74,6 +74,7 @@ version = "0.0.0"
 dependencies = [
  "adit-client",
  "adit-proto",
+ "futures",
  "hex",
  "pyo3",
  "serde_json",
