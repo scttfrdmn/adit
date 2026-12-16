@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **R1 gets its own venv on the client (#137).** `hack/stage-wheels.sh` with `R1=1` stages a vLLM 0.35.0 wheelhouse (with runai-model-streamer and instanttensor for the comparators). `hack/install.sh` builds `/opt/r1-venv` from it, with adit-py and the `adit_vllm` plugin. vLLM pins its own torch, so it can't share the path-tools venv.
 - **Path D's 15 unverified items are checked against the AWS and NVIDIA docs, and `bench/paths/D/` follows (#137).**
   - **Sizing:** capacity rounds up to the EFA increment (4.8 TiB at 1000 MB/s/TiB, not 2.4).
   - **Metadata import:** the DRA waits for the `IMPORT_METADATA_FROM_REPOSITORY` task to succeed and times that task. `delete` and the watchdog cancel pending tasks, which would otherwise block deletion and keep the bill running.
