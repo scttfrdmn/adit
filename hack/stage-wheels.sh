@@ -5,7 +5,8 @@
 # a box booted from the client AMI that does have one (any small x86 instance; no GPU needed), it
 # installs the same packages as hack/install.sh's pathtools stage into a scratch venv, downloads
 # exactly those versions as wheels, checks that a fresh venv installs them with --no-index and
-# imports them, and uploads the wheelhouse, its requirements.txt and s5cmd to
+# imports them, and uploads the wheelhouse, its requirements.txt, s5cmd and path C's tools
+# (mount-s3, lith, fuse3 .debs, under tools/) to
 # s3://$BUCKET/adit/src/wheels-py<XY>-cu<N>/, where install.sh looks for it offline.
 #
 #   BUCKET=scttfrdmn-lith-bench REGION=us-east-1 bash hack/stage-wheels.sh
@@ -48,6 +49,15 @@ log "$(wc -l <"$W/requirements.txt") packages"
 $V wheel -q --no-deps -w "$W" -r "$W/requirements.txt" --extra-index-url "$TORCH_INDEX" || fail "pip wheel"
 v=2.3.0
 curl -fsSL "https://github.com/peak/s5cmd/releases/download/v$v/s5cmd_${v}_Linux-64bit.tar.gz" | tar xz -C "$W" s5cmd || fail s5cmd
+
+# Path C's file systems (#137): Mountpoint for Amazon S3, lith (static binary) and the fuse3 packages
+# they need, as files under tools/ for install.sh to install offline.
+LITH_VERSION=${LITH_VERSION:-v1.18.1}
+mkdir -p "$W/tools" || fail tools
+curl -fsSL "https://s3.amazonaws.com/mountpoint-s3-release/latest/x86_64/mount-s3.deb" -o "$W/tools/mount-s3.deb" || fail mount-s3
+curl -fsSL "https://github.com/scttfrdmn/lith/releases/download/$LITH_VERSION/lith_linux_amd64" -o "$W/tools/lith" || fail lith
+(cd "$W/tools" && apt-get download -qq fuse3 libfuse3-3 libfuse2t64 2>/dev/null || apt-get download -qq fuse3 libfuse3-3 libfuse2) || fail "fuse debs"
+log "tools: $(ls "$W/tools" | tr '\n' ' ')"
 
 # A fresh venv must install from the wheelhouse alone and import every tool.
 python3 -m venv /tmp/whcheck || fail "check venv"
