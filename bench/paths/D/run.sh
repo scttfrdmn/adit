@@ -6,7 +6,7 @@
 # over EFA (LNet efa), and bench/paths/lib/gpuload.py reads every object with KvikIO CuFile, compat
 # mode OFF, into GPU buffers and checks each on the GPU.
 #
-# SCAFFOLD: not yet run. Nothing here has touched AWS. See D/README.md for the UNVERIFIED list.
+# SCAFFOLD: not yet run. Nothing here has touched AWS. D/README.md records what was verified (2026-12-16).
 #
 #   operator side (laptop, AWS_PROFILE=aws; creates and deletes billable resources):
 #     run.sh plan     <workload>   size + cost estimate, no AWS writes
@@ -32,8 +32,9 @@
 #   SUBNET_ID       the client's subnet (one AZ, one subnet: required for create)
 #   SG_ID           the fleet's self-referencing all-traffic security group (EFA requirement; required)
 #   MANIFEST        manifest JSONL (sizes the FS and derives the DRA prefix)
-#   FS_GIB          storage capacity in GiB (default: max(4800, working set x 1.1 rounded up to 2400))
-#   THROUGHPUT      MB/s/TiB (default 1000; GDS requires 1000)
+#   FS_GIB          storage capacity in GiB (default: working set x 1.1 rounded up to the EFA increment)
+#   THROUGHPUT      MB/s/TiB (default 1000). EFA-enabled PERSISTENT_2 comes in increments of 4.8, 9.6,
+#                   19.2 and 38.4 TiB at 1000, 500, 250 and 125 MB/s/TiB (FSx Lustre guide, getting started)
 #   CHUNK_MIB       DRA ImportedFileChunkSize, the per-OST stripe of imported files (default 1024, the AWS default)
 #   DRA_PREFIX      S3 prefix under BUCKET to associate (default: the manifest keys' common directory)
 #   USD_GB_MONTH    storage price (default 0.600, PERSISTENT_2 1000 MB/s/TiB us-east-1)
@@ -42,7 +43,7 @@
 # Client knobs:
 #   FSX_DNS, FSX_MOUNT_NAME   from STATE
 #   MNT             mount point (default /fsx)
-#   EFA_SETUP_URL   AWS EFA client configuration archive (UNVERIFIED default below)
+#   EFA_SETUP_URL   AWS EFA client configuration archive (verified default below, sha256 pinned)
 #   EFA_SETUP_SHA256  if set, the archive must match it
 #   KVIKIO_THREADS, TASK_MIB, CONCURRENCY   read config (tune sweeps lists of them)
 #   COLD_RESET      how the cold pass gets an unhydrated FS: fresh (default: operator ran dra/redra) or
@@ -111,8 +112,9 @@ size_plan() {
     local tput_gib=0
     (( TARGET_GBPS > 0 )) && tput_gib=$(awk -v g="$TARGET_GBPS" -v t="$THROUGHPUT" 'BEGIN{printf "%d", (g*1000/8)/t*1024 + 0.999}')
     (( tput_gib > ws_gib )) && ws_gib=$tput_gib
-    local auto=$(( ((ws_gib + 2399) / 2400) * 2400 ))
-    (( auto < 4800 )) && auto=4800
+    # EFA-enabled PERSISTENT_2 capacity steps by one OSS: 4800 GiB at 1000 MB/s/TiB, 9600 at 500, ...
+    local inc=$(( 4800 * 1000 / THROUGHPUT ))
+    local auto=$(( ((ws_gib + inc - 1) / inc) * inc ))
     FS_GIB=${FS_GIB:-$auto}
     if [[ -z ${DRA_PREFIX-} ]]; then
         # longest common directory of every key; the DRA maps s3://BUCKET/DRA_PREFIX/ to /DRA_PREFIX
@@ -123,7 +125,8 @@ size_plan() {
             END { s=""; for (i=1;i<=n;i++) s=s (i>1?"/":"") p[i]; print s }')
     fi
     [[ -n $DRA_PREFIX ]] || { olog "manifest keys share no directory; set DRA_PREFIX (a DRA on the bucket root imports every object's metadata)"; exit 2; }
-    # $/hr = GiB x $/GB-month / 730 h. FSx bills GB-months prorated hourly; the price quoted is per GB.
+    # $/hr = GiB x $/GB-month / 730 h. FSx bills GB-months prorated by the second; EFA and GDS add no
+    # charge, and AUTOMATIC metadata IOPS are included (Price List USE1-Storage.SSD.1000, $0.600).
     USD_HR=$(awk -v g="$FS_GIB" -v p="$USD_GB_MONTH" 'BEGIN{printf "%.4f", g*p/730}')
     USD_WINDOW=$(awk -v h="$USD_HR" -v m="$WINDOW_MIN" 'BEGIN{printf "%.2f", h*m/60}')
 }
@@ -147,7 +150,7 @@ op_sizing() {
     printf '%-12s %-12s %-12s %-14s %-16s\n' target_Gbps FS_GiB FS_TiB usd_per_hr usd_per_TB_read
     for g in ${SIZING_GBPS:-37.5 100 200 400 800 1600 3200}; do
         awk -v g="$g" -v t="$THROUGHPUT" -v p="$USD_GB_MONTH" 'BEGIN{
-            gib=(g*1000/8)/t*1024; gib=int((gib+2399)/2400)*2400; if (gib<4800) gib=4800;
+            gib=(g*1000/8)/t*1024; inc=4800*1000/t; gib=int((gib+inc-1)/inc)*inc; if (gib<inc) gib=inc;
             hr=gib*p/730; tb_per_hr=g/8*3600/1000;   # TB moved per hour at the target rate
             printf "%-12s %-12d %-12.1f %-14.2f %-16.3f\n", g, gib, gib/1024, hr, hr/tb_per_hr }'
     done
@@ -223,13 +226,25 @@ op_dra() {
         sleep 5
     done
     local wall=$(( $(date +%s) - t0 ))
-    # The DRA wall includes provisioning. The batch import also shows up as a data repository task
-    # (UNVERIFIED: task type name); record its own start/end and counts when present.
-    local task
-    task=$(aws fsx describe-data-repository-tasks --region "$REGION" --output json \
-        --filters "Name=file-system-id,Values=$FS_ID" 2>/dev/null |
-        jq -c '[.DataRepositoryTasks[] | select(.Type|test("IMPORT")) | {id:.TaskId,type:.Type,start:.StartTime,end:.EndTime,status:.Status}] | last')
-    save DRA_CREATED_AT "$t0"; save META_IMPORT_S "$wall"; save META_IMPORT_TASK "${task:-none}"
+    # AVAILABLE does not mean the metadata is imported: BatchImportMetaDataOnCreate runs an
+    # IMPORT_METADATA_FROM_REPOSITORY task after the DRA is created (CreateDataRepositoryAssociation
+    # API). Wait for it to succeed; its own StartTime/EndTime is the metadata import time.
+    local task tj life
+    while :; do
+        tj=$(aws fsx describe-data-repository-tasks --region "$REGION" --output json \
+            --filters "Name=file-system-id,Values=$FS_ID" "Name=task-lifecycle,Values=PENDING,EXECUTING,SUCCEEDED,FAILED,CANCELED" 2>/dev/null |
+            jq -c '[.DataRepositoryTasks[] | select(.Type=="IMPORT_METADATA_FROM_REPOSITORY")] | sort_by(.CreationTime) | last')
+        life=$(jq -r '.Lifecycle // empty' <<<"$tj")
+        [[ $life == SUCCEEDED ]] && break
+        [[ $life == FAILED || $life == CANCELED ]] && { olog "metadata import task $life: $tj"; exit 1; }
+        (( $(date +%s) > DEADLINE )) && { olog "metadata import not done before the deadline: $tj"; exit 1; }
+        sleep 5
+    done
+    task=$(jq -c '{id:.TaskId,start:.StartTime,end:.EndTime,report:.Status}' <<<"$tj")
+    local imp
+    imp=$(python3 -I -c 'import json,sys,datetime as d; t=json.load(sys.stdin); f=lambda v: v if isinstance(v,(int,float)) else d.datetime.fromisoformat(v).timestamp(); print(round(f(t["EndTime"])-f(t["StartTime"])))' <<<"$tj" 2>/dev/null)
+    wall=$(( $(date +%s) - t0 ))
+    save DRA_CREATED_AT "$t0"; save META_IMPORT_S "${imp:-$wall}"; save META_IMPORT_WALL_S "$wall"; save META_IMPORT_TASK "${task:-none}"
     save DRA_GEN "$(( ${DRA_GEN:-0} + 1 ))"
     olog "DRA $id AVAILABLE: metadata import wall ${wall}s for $OBJECTS objects (task: ${task:-none}); generation $DRA_GEN"
     # results row-side record; the client copies META_IMPORT_S into each row's config.
@@ -262,6 +277,7 @@ op_delete() {
     local s
     s=$(fs_state "$FS_ID")
     if [[ -n $s && $s != None && $s != DELETING ]]; then
+        cancel_tasks
         aws fsx delete-file-system "${AWSF[@]}" --file-system-id "$FS_ID" >/dev/null ||
             { olog "delete-file-system $FS_ID failed: the bill continues; fix by hand"; exit 1; }
     fi
@@ -276,6 +292,14 @@ op_delete() {
     olog "remaining adit FSx in $REGION:"; op_status
 }
 
+cancel_tasks() { # a file system with a PENDING or EXECUTING task cannot be deleted (DataRepositoryTask API)
+    local t
+    for t in $(aws fsx describe-data-repository-tasks "${AWSF[@]}" --filters "Name=file-system-id,Values=$FS_ID" "Name=task-lifecycle,Values=PENDING,EXECUTING" \
+            --query 'DataRepositoryTasks[].TaskId' --output text 2>/dev/null); do
+        aws fsx cancel-data-repository-task "${AWSF[@]}" --task-id "$t" >/dev/null && olog "cancelled task $t before delete"
+    done
+}
+
 op_watchdog() {
     # Started by create. Sleeps to the deadline, then deletes the FS if it still exists. FSx is not
     # covered by spawn's --cost-limit, so this is the only automatic stop.
@@ -288,6 +312,7 @@ op_watchdog() {
     s=$(fs_state "$FS_ID")
     if [[ -n $s && $s != None && $s != DELETING ]]; then
         olog "watchdog: deadline reached, deleting $FS_ID"
+        cancel_tasks
         aws fsx delete-file-system "${AWSF[@]}" --file-system-id "$FS_ID" >/dev/null || olog "watchdog: delete FAILED for $FS_ID"
     fi
 }
@@ -317,9 +342,15 @@ client_prologue() {
 }
 
 cl_setup() {
+    # 0. FSx GDS clients: P5, P5e, P5en, P6-B200 and P6-B300 only (FSx Lustre guide, "Configuring
+    #    EFA clients"); AWS's setup script refuses --optimized-for-gds anywhere else.
+    local itype
+    itype=$(curl -fs -H "X-aws-ec2-metadata-token: $(curl -fs -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)" \
+        http://169.254.169.254/latest/meta-data/instance-type)
+    case $itype in p5.*|p5e.*|p5en.*|p6-b200.*|p6-b300.*) ;; *) log "$itype: FSx does not support GDS clients on this type (path D needs P5/P5e/P5en/P6)"; exit 1 ;; esac
     # 1. Lustre client for the running kernel (Ubuntu DLAMI). Repository and key per the FSx Lustre
-    #    User Guide "Installing the Lustre client" (Ubuntu). UNVERIFIED for kernel 7.0.0-*-aws: the FSx
-    #    repo ships lustre-client-modules per AWS kernel and may lag the DLAMI's kernel.
+    #    User Guide "Installing the Lustre client" (Ubuntu); the client matrix covers Ubuntu 24 kernels
+    #    7.0.0-1012 onward (2.15.6-1fsx36).
     local codename
     codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
     wget -qO - https://fsx-lustre-client-repo-public-keys.s3.amazonaws.com/fsx-ubuntu-public-key.asc |
@@ -330,8 +361,8 @@ cl_setup() {
     sudo apt-get install -y -q "lustre-client-modules-$(uname -r)" lustre-client-utils ||
         { log "no lustre-client-modules for kernel $(uname -r): path D cannot run on this AMI"; exit 1; }
     # 2. EFA + GDS client configuration. AWS publishes a setup script for EFA-enabled FSx clients;
-    #    `--optimized-for-gds` is the GDS variant. UNVERIFIED: archive URL, entry point name and flag
-    #    spelling; check the FSx Lustre User Guide "Configuring EFA clients" before G3.
+    #    `--optimized-for-gds` is the GDS variant (verified 2026-12-16 against the guide; entry point
+    #    configure-efa-fsx-lustre-client/setup.sh).
     EFA_SETUP_URL=${EFA_SETUP_URL:-https://docs.aws.amazon.com/fsx/latest/LustreGuide/samples/configure-efa-fsx-lustre-client.zip}
     local d=/tmp/adit-d-efa
     rm -rf "$d"; mkdir -p "$d"
@@ -339,18 +370,40 @@ cl_setup() {
     local sum
     sum=$(sha256sum "$d/efa.zip" | cut -d' ' -f1)
     log "EFA client setup archive sha256=$sum"
-    [[ -z ${EFA_SETUP_SHA256-} || $sum == "$EFA_SETUP_SHA256" ]] || { log "sha256 mismatch (want $EFA_SETUP_SHA256)"; exit 1; }
+    EFA_SETUP_SHA256=${EFA_SETUP_SHA256-864df00177c1315059ac70ef77de7d82cb9742060258ccb202d3d9b9ba473716}  # verified 2026-12-16
+    [[ -z $EFA_SETUP_SHA256 || $sum == "$EFA_SETUP_SHA256" ]] || { log "sha256 mismatch (want $EFA_SETUP_SHA256)"; exit 1; }
     (cd "$d" && unzip -q efa.zip)
     local setup
     setup=$(find "$d" -name 'setup.sh' -o -name 'configure-efa*.sh' | head -1)
     [[ -n $setup ]] || { log "no setup script in the archive: $(cd "$d" && find . -type f | head)"; exit 1; }
-    sudo bash "$setup" --optimized-for-gds 2>&1 | tee bench/runs/D-efa-setup.log
+    # The script refuses when libcfs is loaded, and with its default systemd service it exits 0
+    # without configuring anything if that service is already enabled: unload Lustre and use
+    # --configure-once.
+    lsmod | grep -q '^libcfs' && sudo lustre_rmmod
+    sudo bash "$setup" --configure-once --optimized-for-gds 2>&1 | tee bench/runs/D-efa-setup.log
     local rc=${PIPESTATUS[0]}
     [[ $rc == 0 ]] || { log "EFA client setup exited $rc (bench/runs/D-efa-setup.log)"; exit 1; }
     echo "efa_setup_url=$EFA_SETUP_URL sha256=$sum" >bench/runs/D-efa-setup.id
-    # 3. nvidia-fs: GDS on Lustre goes through the nvidia-fs kernel module (UNVERIFIED that the
-    #    DLAMI's GDS 1.17 ships it built for this kernel). Turn on its read counters: the proof of GDS.
-    sudo modprobe nvidia_fs || log "WARNING: nvidia_fs did not load: GDS cannot be active"
+    # 3. nvidia-fs: Lustre GDS needs it, at >= 2.24.2 with 128 peer devices (AWS), and kernel 7.0
+    #    support arrived in v2.29.4 (GDS 1.18), after CUDA 13.2's GDS 1.17. Build it from the staged
+    #    source (NVFS_SRC: a tarball path or s3:// URI; hack/stage-wheels.sh stages it under tools/)
+    #    unless a new-enough module is already loaded. Its read counters are the proof of GDS.
+    local have want=2.29.4
+    have=$(modinfo -F version nvidia_fs 2>/dev/null)
+    if [[ -z $have ]] || [[ $(printf '%s\n%s\n' "$want" "$have" | sort -V | head -1) != "$want" ]]; then
+        NVFS_SRC=${NVFS_SRC:-/opt/adit-wheels/tools/gds-nvidia-fs.tar.gz}
+        local nd=/tmp/adit-nvfs
+        rm -rf "$nd" && mkdir -p "$nd"
+        if [[ $NVFS_SRC == s3://* ]]; then aws s3 cp --only-show-errors "$NVFS_SRC" "$nd/n.tgz" --region "$REGION"; else cp "$NVFS_SRC" "$nd/n.tgz"; fi ||
+            { log "no nvidia-fs source at $NVFS_SRC (have ${have:-none}, need >= $want)"; exit 1; }
+        (cd "$nd" && tar xzf n.tgz --strip-components=1 && cd src && sudo make NVFS_MAX_PEER_DEVS=128 NVFS_MAX_PCI_DEPTH=16 >"$nd/build.log" 2>&1) ||
+            { log "nvidia-fs build failed ($nd/build.log)"; exit 1; }
+        sudo rmmod nvidia_fs 2>/dev/null
+        sudo insmod "$nd/src/nvidia-fs.ko" || { log "nvidia-fs insmod failed"; exit 1; }
+    fi
+    modinfo nvidia_fs 2>/dev/null | grep -E '^(version|filename)' | tee bench/runs/D-nvfs.txt
+    # rw_stats_enabled costs some small-I/O performance (NVIDIA); it stays on for the proof, and the
+    # row's config says so.
     [[ -w /sys/module/nvidia_fs/parameters/rw_stats_enabled ]] || sudo chmod a+w /sys/module/nvidia_fs/parameters/rw_stats_enabled 2>/dev/null
     echo 1 | sudo tee /sys/module/nvidia_fs/parameters/rw_stats_enabled >/dev/null 2>&1
     log "setup done"
@@ -366,13 +419,17 @@ cl_mount() {
     # NIDs must be reached through it. Record both; a tcp-only LNet means the run is over ENA.
     sudo lnetctl net show 2>&1 | tee bench/runs/D-lnet.txt
     sudo lctl list_nids 2>&1 | tee -a bench/runs/D-lnet.txt
-    grep -q 'efa' bench/runs/D-lnet.txt && LNET=efa || LNET=tcp-only
+    local efa_nids efa_peers
+    efa_nids=$(sudo lnetctl net show --net efa 2>/dev/null | grep -c '@efa')
+    efa_peers=$(sudo lnetctl peer show 2>/dev/null | grep -c '@efa')
+    echo "efa_nids=$efa_nids efa_peers=$efa_peers" >>bench/runs/D-lnet.txt
+    (( efa_nids > 0 && efa_peers > 0 )) && LNET=efa || LNET=tcp-only
     echo "lnet=$LNET" >>bench/runs/D-lnet.txt
     lfs df -h "$MNT" | tee -a bench/runs/D-lnet.txt
     log "mounted $MNT lnet=$LNET"
 }
 
-nvfs_read_mib() { # sum of readMiB in nvidia-fs stats (UNVERIFIED field name); "unknown" if absent
+nvfs_read_mib() { # sum of readMiB in nvidia-fs stats ("Reads : n= ok= err= readMiB=", with rw_stats_enabled=1); "unknown" if absent
     local v
     v=$(grep -oE 'readMiB=[0-9]+' /proc/driver/nvidia-fs/stats 2>/dev/null | head -1 | cut -d= -f2)
     echo "${v:-unknown}"
@@ -381,13 +438,15 @@ nvfs_read_mib() { # sum of readMiB in nvidia-fs stats (UNVERIFIED field name); "
 write_cufile_json() {
     # cuFile must not fall back to POSIX on its own: KvikIO compat OFF only governs KvikIO, while
     # libcufile has its own allow_compat_mode. Start from the system config, force it off, log to a
-    # known dir. posix_gds_min_kb=0 keeps small reads on GDS too. (UNVERIFIED key paths for 1.17.)
+    # known dir. posix_gds_min_kb=0 keeps small reads on GDS too. Keys verified against the GDS
+    # configuration guide; logging stays at ERROR for measured passes (INFO costs performance), and
+    # CUFILE_LOG_LEVEL=INFO is for the preflight only.
     mkdir -p "$CUFILE_LOGDIR"
     local src=/etc/cufile.json
     [[ -r $src ]] || src=/usr/local/cuda/gds/cufile.json
     sed -E 's://.*$::' "$src" 2>/dev/null | jq --arg d "$(pwd)/$CUFILE_LOGDIR" '
         .properties.allow_compat_mode = false
-        | .logging.dir = $d | .logging.level = "INFO"
+        | .logging.dir = $d | .logging.level = (env.CUFILE_LOG_LEVEL // "ERROR")
         | .fs.lustre.posix_gds_min_kb = 0' >"$CUFILE_JSON" ||
         { log "cannot build $CUFILE_JSON from $src"; return 1; }
     export CUFILE_ENV_PATH_JSON=$(pwd)/$CUFILE_JSON
@@ -423,9 +482,12 @@ drop_client() {
 hsm_count() { # hsm_count released|hydrated: how many manifest files are in that state
     local n=0 f st
     while read -r f; do
-        st=$(lfs hsm_state "$MNT/$f" 2>/dev/null)
-        if [[ $1 == released ]]; then [[ $st == *released* ]] && n=$((n + 1))
-        else [[ -n $st && $st != *released* ]] && n=$((n + 1)); fi
+        # HSM state needs root; the flags word's 0x4 bit is "released" (a name grep gives false
+        # positives on file names, as AWS's own script notes).
+        st=$(sudo lfs hsm_state "$MNT/$f" 2>/dev/null | sed -n 's/.*(0x\([0-9a-fA-F]*\)).*/\1/p')
+        [[ -n $st ]] || continue
+        if [[ $1 == released ]]; then (( 0x$st & 0x4 )) && n=$((n + 1))
+        else (( 0x$st & 0x4 )) || n=$((n + 1)); fi
     done < <(jq -r .key "$MANIFEST")
     echo "$n"
 }
