@@ -154,6 +154,30 @@ impl Client {
         let r = py.detach(|| self.rt.block_on(self.inner.get(path, url, start..end, dest_offset)));
         r.map(|rep| (rep.bytes, rep.s3_requests)).map_err(err)
     }
+
+    /// Fetch many ranges concurrently, at most `concurrency` in flight. Each request is
+    /// `(path, url, start, end, dest_offset)`. Returns `(bytes, s3_requests)` per request, in order;
+    /// raises on the first failure (the R1 vLLM loader fetches a rank's tensors this way, #137).
+    #[pyo3(signature = (reqs, concurrency=32))]
+    fn get_many(
+        &self,
+        py: Python<'_>,
+        reqs: Vec<(String, String, u64, u64, u64)>,
+        concurrency: usize,
+    ) -> PyResult<Vec<(u64, u64)>> {
+        use futures::stream::{self, StreamExt, TryStreamExt};
+        let inner = &self.inner;
+        let r = py.detach(|| {
+            self.rt.block_on(
+                stream::iter(reqs.iter().map(|(path, url, s, e, off)| async move {
+                    inner.get(path, url, *s..*e, *off).await.map(|rep| (rep.bytes, rep.s3_requests))
+                }))
+                .buffered(concurrency.max(1))
+                .try_collect::<Vec<_>>(),
+            )
+        });
+        r.map_err(err)
+    }
 }
 
 #[pymodule]
