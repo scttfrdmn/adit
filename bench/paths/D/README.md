@@ -168,37 +168,37 @@ There are also two checks on every pass, done by `annotate.py`:
 - The g7e.12xlarge has one EFA device, shared by the Lustre LNet efa network and anything else that
   uses EFA. Path D runs alone on the box.
 
-## UNVERIFIED (check before the first create)
+## Verified against the AWS and NVIDIA docs (2026-12-16)
 
-1. The `aws fsx create-file-system` shape: `EfaEnabled=true` and
-   `MetadataConfiguration={Mode=AUTOMATIC}` inside `--lustre-configuration`, whether EFA requires the
-   metadata configuration, `--file-system-type-version 2.15`, and `DataCompressionType=NONE`
-   alongside GDS.
-2. The capacity rules for EFA-enabled 1000 MB/s/TiB file systems: the 4800 GiB minimum is given, but
-   the 2400 GiB increment used by `FS_GIB` auto-sizing is assumed.
-3. Whether EFA enablement adds any charge to the $0.600/GB-month storage rate.
-4. Which instance types FSx supports for GDS (is g7e on the list?), and GDS-over-EFA support on the
-   Lustre client.
-5. The EFA client setup archive URL
-   (`https://docs.aws.amazon.com/fsx/latest/LustreGuide/samples/configure-efa-fsx-lustre-client.zip`),
-   its entry-point script name (`setup.sh` is assumed) and the `--optimized-for-gds` flag spelling.
-   Pin `EFA_SETUP_SHA256` once it is verified.
-6. The mount: whether the mount NID stays `<dns>@tcp:/<mountname>` with EFA, and whether
-   `lnetctl net show` shows an `efa` net when EFA is in use.
-7. The FSx Ubuntu client repository URL and keyring path, the package names, and kernel coverage for
-   `7.0.0-*-aws`.
-8. Whether the DRA metadata import appears as a data repository task (the runner filters
-   `describe-data-repository-tasks` on `Type` containing `IMPORT`), and whether DRA `AVAILABLE` marks
-   the end of the batch import. Today `META_IMPORT_S` is the time from create to `AVAILABLE`.
-9. A nested `FileSystemPath` (`/adit/r1`) for a DRA.
-10. The nvidia-fs stats format (`/proc/driver/nvidia-fs/stats`, the `readMiB=` field, the
-    `rw_stats_enabled` parameter) on GDS 1.17, and whether nvidia-fs is required at all for Lustre
-    GDS on this driver/CUDA (13.2).
-11. The `gdscheck -p` output line for Lustre (`Lustre … : Supported`).
-12. The KvikIO Python API in `/opt/adit-venv`: `kvikio.defaults.compat_mode()`,
-    `kvikio.cufile_driver.properties.is_gds_available`, `CuFile.is_compat_mode_preferred`.
-13. The cufile.json keys: `properties.allow_compat_mode`, `logging.dir` / `logging.level` and
-    `fs.lustre.posix_gds_min_kb`.
-14. Whether a GDS read of a released (unhydrated) file blocks correctly on the HSM restore, and
-    stays on GDS instead of failing or going through POSIX.
-15. `lfs hsm_state` / `lfs hsm_release` on FSx DRA files (the `released` flag).
+1. **`create-file-system` shape: correct.**
+   - EFA requires PERSISTENT_2 with a metadata configuration. Version 2.15 is the default with one; 2.12 is not allowed.
+   - `DataCompressionType=NONE` is valid.
+2. **Capacity:** EFA-enabled PERSISTENT_2 comes in increments of 4.8, 9.6, 19.2 and 38.4 TiB at 1000, 500, 250 and 125 MB/s/TiB. `FS_GIB` rounds up to that increment.
+3. **Price:** \$0.600/GB-month (`USE1-Storage.SSD.1000`).
+   - EFA and GDS add no charge, and AUTOMATIC metadata IOPS are included.
+   - Billing is prorated by the second.
+   - 4800 GiB is about \$3.95/hr.
+4. **GDS clients:** P5, P5e, P5en, P6-B200 and P6-B300 only, with nvidia-fs ≥ 2.24.2.
+   - **g7e: EFA only, no GDS.** Path D cannot run there, and `cl_setup` refuses it.
+   - Per client: 700 Gb/s over EFA, 1200 Gb/s with GDS.
+   - The security group needs self-referencing all-traffic rules inbound and outbound.
+5. **EFA client archive:** the URL is confirmed, the entry point is `configure-efa-fsx-lustre-client/setup.sh`, and the flag is `--optimized-for-gds`. sha256 `864df001…3716` is pinned.
+   - Run it with `--configure-once`: by default it installs a systemd service and does nothing if one is already enabled.
+   - It refuses when `libcfs` is loaded.
+6. **Mount:** stays `<dns>@tcp:/<mountname>`. With EFA, `lnetctl net show --net efa` lists `@efa` NIDs and `lnetctl peer show` has `@efa` peers; `cl_mount` checks both.
+7. **Lustre client repository, keyring and package names: confirmed.** The client matrix covers Ubuntu 24 kernels 7.0.0-1012 onward (2.15.6-1fsx36).
+8. **Metadata import:** a DRA's `AVAILABLE` does not mean its metadata is imported.
+   - The batch import is an `IMPORT_METADATA_FROM_REPOSITORY` task, and `op_dra` waits for it to succeed. `META_IMPORT_S` is that task's EndTime − StartTime.
+   - A file system with a PENDING or EXECUTING task cannot be deleted, so `delete` and the watchdog cancel such tasks first.
+9. **Nested `FileSystemPath`** (`/adit/r1/`): allowed, with a leading slash.
+10. **nvidia-fs:** required for Lustre GDS, built with 128 peer devices.
+    - Kernel 7.0 support arrived in v2.29.4 (GDS 1.18), after CUDA 13.2's GDS 1.17. `cl_setup` builds it from the staged source (`hack/stage-wheels.sh`, `tools/gds-nvidia-fs.tar.gz`) unless a new-enough module is loaded.
+    - The stats line is `Reads : n= ok= err= readMiB=`, with `rw_stats_enabled=1`.
+11. **`gdscheck -p`:** prints `FSx Lustre : Supported`.
+12. **KvikIO 26.10:** the calls are `kvikio.defaults.get("compat_mode")`, `kvikio.cufile_driver.get("is_gds_available")` and `kvikio.defaults.is_compat_mode_preferred()`. `gdsprobe.py` uses them; the old `compat_mode()` call made the preflight always fail.
+13. **`cufile.json` keys: confirmed.** Logging is ERROR for measured passes (INFO costs performance), and `CUFILE_LOG_LEVEL=INFO` is for the preflight only.
+14. **A GDS read of a released (unhydrated) file is not documented.** The per-pass nvidia-fs and EFA deltas flag a fallback. Run a one-file cold probe before G3.
+15. **`lfs hsm_state` needs root.** "Released" is bit `0x4` of the flags word; a name grep gives false positives.
+    - `lfs hsm_release` is no longer documented. The documented way is a `RELEASE_DATA_FROM_FILESYSTEM` data repository task.
+
+**Validation box:** path D needs a P5-class client, so it is validated in the block's first hour, or in a short p5 session. It cannot be validated on the g7e validation fleet.

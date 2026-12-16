@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Path D's 15 unverified items are checked against the AWS and NVIDIA docs, and `bench/paths/D/` follows (#137).**
+  - **Sizing:** capacity rounds up to the EFA increment (4.8 TiB at 1000 MB/s/TiB, not 2.4).
+  - **Metadata import:** the DRA waits for the `IMPORT_METADATA_FROM_REPOSITORY` task to succeed and times that task. `delete` and the watchdog cancel pending tasks, which would otherwise block deletion and keep the bill running.
+  - **Client checks:** setup refuses non-P5/P6 clients (FSx GDS clients). LNet must show `@efa` NIDs and peers.
+  - **EFA setup:** runs with `--configure-once`, with its archive sha256 pinned.
+  - **nvidia-fs:** built from staged source (≥ v2.29.4, needed on kernel 7.0) with 128 peer devices.
+  - **Logging and HSM:** cuFile logging is ERROR for measured passes, and HSM state is read as root from its flags bit.
+  - **`gdsprobe.py`:** uses KvikIO 26.10's API; its `compat_mode()` call made the preflight always fail.
 - **`hack/g2.sh idle98` captures what ai-dynamo/nixl#2505 asked for (#98).** It records the client's RDMA queue pairs every 2 s during each arm, and the proxies' queue pairs before each arm (`rdma res show qp`), into `idle98<tag>-client-qp.txt` and `idle98<tag>-proxy-qp-<n>.txt`. It also turns on EFA provider logs at warn (`FI_LOG_PROV=efa`) on the client and the proxies. Together they test whether a failing arm's client reuses a departed client's QP numbers.
 - **Path C runs offline (#137).** `hack/stage-wheels.sh` also stages Mountpoint for Amazon S3, lith and the fuse3 packages under the wheelhouse's `tools/`. `hack/install.sh` installs them on an offline client, and `bench/paths/C/run.sh`'s `INSTALL=1` uses that copy when it is there.
 - **`hack/health.sh` fails a pair whose probe saw any EFA retransmit or retransmit timeout (#114).** Both degraded pairs in G2 showed them in the probe (5/1 and 2/1); one passed the 180 Gb/s floor at 194 Gb/s and then ran at about 23 Gb/s under load. No healthy probe did (0/0 in 9). `ALLOW_RETRANS=1` reports without failing.
