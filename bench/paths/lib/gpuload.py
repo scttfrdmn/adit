@@ -8,6 +8,10 @@ Modes:
   B's second loader.
 - `cufile`: KvikIO CuFile over a filesystem path. In compatibility mode (POSIX read + bounce) it is
   path C on a FUSE mount; with GDS it is path D on FSx for Lustre.
+- `nixlobj`: NIXL's OBJ (S3) plugin on the GPU host, through NIXL's Python API: each object is read
+  in `--obj-chunk-mib` pieces into a pinned, NIXL-registered host buffer (the OBJ engines on AWS take
+  DRAM only; VRAM needs cuObject), then copied host -> device. This is path F (#121), run from the
+  published `nixl-cu13` wheel (it bundles the OBJ plugin and the AWS SDK), as a user would.
 
 With `--devices 0,1,...` objects go round-robin across the listed GPUs (G2's 8-GPU client), each
 GPU with its own `--buffer-gib` per wave, and each object is checked on the GPU it landed on.
@@ -42,7 +46,7 @@ def load_lines(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", required=True, choices=["remotefile", "s3connector", "cufile"])
+    ap.add_argument("--mode", required=True, choices=["remotefile", "s3connector", "cufile", "nixlobj"])
     ap.add_argument("--plan", help="manifest JSONL with presigned `url` (remotefile)")
     ap.add_argument("--manifest", help="manifest JSONL (s3connector, cufile)")
     ap.add_argument("--dir", help="file root: object key K is DIR/K (cufile)")
@@ -53,6 +57,9 @@ def main():
     ap.add_argument("--task-size-mib", type=int, default=0, help="KvikIO task size (0 = default)")
     ap.add_argument("--compat", choices=["on", "off", "auto"], default="auto", help="KvikIO compat mode")
     ap.add_argument("--concurrency", type=int, default=1, help="objects in flight")
+    ap.add_argument("--obj-chunk-mib", type=int, default=256, help="nixlobj: bytes per NIXL read and pinned staging slot")
+    ap.add_argument("--obj-gbps", type=int, default=100, help="nixlobj: OBJ backend throughput_target_gbps (sizes the CRT's connections)")
+    ap.add_argument("--obj-crt-min", type=int, default=10 << 20, help="nixlobj: crtMinLimit (objects at least this large use the CRT client)")
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--buffer-gib", type=int, default=80, help="GPU memory per GPU per wave; objects are loaded in waves that fit")
     ap.add_argument("--schema", default="bench/schema/paths.csv")
@@ -92,6 +99,66 @@ def main():
         def read(o, buf):
             with kvikio.CuFile(os.path.join(a.dir, o["key"]), "r") as f:
                 return f.read(buf)
+    elif a.mode == "nixlobj":
+        import threading
+        try:  # the published wheel (nixl-cu13) installs its API as nixl_cu13; the `nixl` meta package re-exports it
+            from nixl._api import nixl_agent, nixl_agent_config, nixl_thread_sync_t
+        except ImportError:
+            from nixl_cu13._api import nixl_agent, nixl_agent_config, nixl_thread_sync_t
+
+        chunk = a.obj_chunk_mib << 20
+        params = {"region": a.region, "crtMinLimit": str(a.obj_crt_min), "throughput_target_gbps": str(a.obj_gbps)}
+        agents, obj_ids, lock, tls = {}, {}, threading.Lock(), threading.local()
+
+        def agent_for(bucket):
+            # One agent per bucket: the OBJ backend is configured with one bucket, and an agent
+            # holds one backend instance per type. Thread sync STRICT: reads come from many threads.
+            with lock:
+                if bucket not in agents:
+                    ag = nixl_agent(f"gpuload-F-{len(agents)}",
+                                    nixl_agent_config(backends=[], sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_STRICT))
+                    ag.create_backend("OBJ", dict(params, bucket=bucket))
+                    agents[bucket] = ag
+                return agents[bucket]
+
+        def slot_for(ag):
+            # One pinned staging slot per (thread, agent), registered with NIXL once.
+            slots = getattr(tls, "slots", None)
+            if slots is None:
+                slots = tls.slots = {}
+            if ag.name not in slots:
+                mem = cp.cuda.alloc_pinned_memory(chunk)
+                ag.register_memory([(mem.ptr, chunk, 0, "")], "DRAM", backends=["OBJ"])
+                slots[ag.name] = mem
+            return slots[ag.name].ptr
+
+        def obj_id(ag, o):
+            # The OBJ backend maps a registration's devId to its object key (metaInfo).
+            with lock:
+                k = (ag.name, o["key"])
+                if k not in obj_ids:
+                    obj_ids[k] = len(obj_ids) + 1
+                    ag.register_memory([(0, o["size"], obj_ids[k], o["key"])], "OBJ", backends=["OBJ"])
+                return obj_ids[k]
+
+        def read(o, buf):
+            ag = agent_for(o["bucket"])
+            slot, oid, done = slot_for(ag), obj_id(ag, o), 0
+            while done < o["size"]:
+                n = min(chunk, o["size"] - done)
+                h = ag.initialize_xfer("READ", ag.get_xfer_descs([(slot, n, 0)], "DRAM"),
+                                       ag.get_xfer_descs([(done, n, oid)], "OBJ"), ag.name, backends=["OBJ"])
+                st = ag.transfer(h)
+                while st == "PROC":
+                    time.sleep(0.0002)
+                    st = ag.check_xfer_state(h)
+                ag.release_xfer_handle(h)
+                if st != "DONE":
+                    return done
+                with cp.cuda.Device(buf.device.id):
+                    cp.cuda.runtime.memcpy(buf.data.ptr + done, slot, n, cp.cuda.runtime.memcpyHostToDevice)
+                done += n
+            return done
     else:
         import torch
         from s3torchconnector import S3ReaderConstructor  # noqa: F401  (version check)
@@ -187,7 +254,9 @@ def main():
             "host_mem_write_bytes": m["host_mem_write_bytes"] if m["host_mem_write_bytes"] is not None else "unavailable",
             "efa_rx_bytes": m["efa_rx_bytes"] if m["efa_rx_bytes"] is not None else 0,
             "oracle": "MISMATCH" if bad else "ok",
-            "config": f"mode={a.mode};compat={a.compat};threads={a.threads or 'default'};"
+            "config": (f"obj_chunk_mib={a.obj_chunk_mib};obj_gbps={a.obj_gbps};obj_crt_min={a.obj_crt_min};"
+                       if a.mode == "nixlobj" else "") +
+                      f"mode={a.mode};compat={a.compat};threads={a.threads or 'default'};"
                       f"task_size_mib={a.task_size_mib or 'default'};concurrency={a.concurrency};waves={len(waves)};"
                       f"devices={' '.join(map(str, devices))}",
             "notes": "; ".join(notes + ([m["perf_note"]] if m["perf_note"] else [])),

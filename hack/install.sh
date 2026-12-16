@@ -238,6 +238,8 @@ elif [[ $ROLE == client ]] && ! done_ pathtools; then
     $V install -q "kvikio-cu${cu}" || $V install -q kvikio-cu12 || fail kvikio
     $V install -q torch --index-url "https://download.pytorch.org/whl/cu${cu}0" || $V install -q torch || fail torch
     $V install -q s3torchconnector || fail s3torchconnector
+    # Path F (#121): NIXL's OBJ (S3) plugin as published, at the release adit pins (NIXL_REF = v1.6.0).
+    $V install -q "nixl-cu${cu}==1.6.0" || fail "nixl-cu${cu} (path F)"
     chown -R "$ADIT_USER" /opt/adit-venv
     mark pathtools
 fi
