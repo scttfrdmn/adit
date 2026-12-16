@@ -34,7 +34,7 @@ ROLE=${1-}
 # NIXL is pinned to an upstream main commit (Scott, 2026-10-23): it has the LIBFABRIC fixes adit
 # needs and no release has them yet: sender-keyed notifications (ai-dynamo/nixl#2294, adit #50) and
 # the endpoint/CQ lock (#2308, adit #51). Move to the first release containing both.
-NIXL_REF=${NIXL_REF:-a9f1f7a76f46f0ee78ec7448936d48ca52073fe3}
+NIXL_REF=${NIXL_REF:-cf2461e0efd5839a975d325c92c317b827462745}
 NIXL_TAG=$NIXL_REF
 # v0.15.4 (latest tag) uses GPR_ASSERT, which gRPC 1.73 removed; NIXL builds master. Pinned here.
 ETCD_CPP_REF=${ETCD_CPP_REF:-7c6e714f188f9576e25e0350cac4181139eec23e}
