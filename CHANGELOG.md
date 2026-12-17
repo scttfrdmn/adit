@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **idle98 takes EFA queue-pair numbers from libfabric's INFO log (#98).** `rdma res show qp` lists no EFA QPs, so the earlier capture was empty. adit-get and the proxies now run with `FI_LOG_LEVEL=info FI_LOG_PROV=efa`, and the step writes every `QP enabled! qp_n … qkey …` line per arm to `idle98<tag>-client-qp.txt` and `idle98<tag>-proxy-qp.txt`. On the validation g7e, consecutive client processes got QPNs 16384, 32768, 49152 and 0, so a QPN recurs every fourth process per device.
 - **Fixes from the first validation session (#137).**
   - **Path F:** it now loads NIXL's OBJ plugin from the `nixl-cu13` wheel's own plugin directory. The wheel defaults to `/opt/nvidia/nvda_nixl`, where adit's source-built NIXL lives without the OBJ plugin.
   - **Every path:** the active CUDA toolkit's libraries come first on `LD_LIBRARY_PATH` (`bench/paths/lib/common.sh`). The DLAMI's ld.so resolved `libcufile.so.0` from CUDA 12.8 ahead of 13.2, so 13.2's `libcuobjclient` failed to load, and KvikIO (paths B, C and D) loaded the older cuFile.
