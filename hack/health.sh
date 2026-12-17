@@ -15,8 +15,18 @@ set +e
 set -uo pipefail
 echo "opts=$-"
 CLIENT=$1 PROXY=$2 CIP=$3 MIN=${4-180}
-line=$(bash "$(dirname "$0")/wseries.sh" "$CLIENT" "$PROXY" "$CIP" 1 0 4096 32 health | grep '^health,' | tail -1)
+probe() { bash "$(dirname "$0")/wseries.sh" "$CLIENT" "$PROXY" "$CIP" 1 0 4096 32 health | grep '^health,' | tail -1; }
+line=$(probe)
 echo "health: $line"
+# The first probe of a fresh pair can show a few retransmits that do not recur: a validation pair
+# showed 24/2 at 274 Gb/s, then 0/0 at 299-311 Gb/s twice (2026-12-17). When retransmits are the
+# only fault, re-probe once and judge the second probe; a degraded pair keeps them (both G2 cases).
+r=$(cut -d, -f10 <<<"$line"); t=$(cut -d, -f11 <<<"$line"); g=$(cut -d, -f7 <<<"$line")
+if [[ ${ALLOW_RETRANS-0} != 1 && ( ${r:-0} != 0 || ${t:-0} != 0 ) ]] && awk -v g="${g:-0}" -v m="$MIN" 'BEGIN{exit !(g>=m)}'; then
+    echo "health: retransmits ${r}/${t} on the first probe; re-probing once"
+    line=$(probe)
+    echo "health: $line"
+fi
 gbps=$(cut -d, -f7 <<<"$line")
 werr=$(cut -d, -f9 <<<"$line")
 retr=$(cut -d, -f10 <<<"$line")

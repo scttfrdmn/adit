@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Fixes from the first validation session (#137).**
+  - **Path F:** it now loads NIXL's OBJ plugin from the `nixl-cu13` wheel's own plugin directory. The wheel defaults to `/opt/nvidia/nvda_nixl`, where adit's source-built NIXL lives without the OBJ plugin.
+  - **Every path:** the active CUDA toolkit's libraries come first on `LD_LIBRARY_PATH` (`bench/paths/lib/common.sh`). The DLAMI's ld.so resolved `libcufile.so.0` from CUDA 12.8 ahead of 13.2, so 13.2's `libcuobjclient` failed to load, and KvikIO (paths B, C and D) loaded the older cuFile.
+  - **`F/run.sh`:** fails when gpuload fails, instead of exiting 0.
+  - **Health gate:** re-probes once when retransmits are a probe's only fault. A fresh pair's first probe can show a few that don't recur.
 - **NIXL and `nixl-sys` move from upstream main `a9f1f7a7` to the v1.6.0 release (`cf2461e0`).** v1.6.0 is the first release that has ai-dynamo/nixl#2294 and #2308, the reason for the pin, and it contains `a9f1f7a7`. The Rust bindings are unchanged since the old pin. `hack/install.sh`'s `NIXL_REF`, `Cargo.toml`, `Cargo.lock` and CLAUDE.md follow.
 - **R1 gets its own venv on the client (#137).** `hack/stage-wheels.sh` with `R1=1` stages a vLLM 0.35.0 wheelhouse (with runai-model-streamer and instanttensor for the comparators). `hack/install.sh` builds `/opt/r1-venv` from it, with adit-py and the `adit_vllm` plugin. vLLM pins its own torch, so it can't share the path-tools venv.
 - **Path D's 15 unverified items are checked against the AWS and NVIDIA docs, and `bench/paths/D/` follows (#137).**

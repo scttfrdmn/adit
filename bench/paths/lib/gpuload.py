@@ -101,6 +101,16 @@ def main():
                 return f.read(buf)
     elif a.mode == "nixlobj":
         import threading
+        # The wheel's NIXL falls back to its build prefix's plugin directory (/opt/nvidia/nvda_nixl), which
+        # is also where adit's source-built NIXL lives, without the OBJ plugin: point it at the wheel's own.
+        import importlib.util
+        for mod in ("nixl_cu13", "nixl_cu12"):
+            spec = importlib.util.find_spec(mod)
+            if spec and spec.origin:
+                plug = os.path.join(os.path.dirname(os.path.dirname(spec.origin)), f".{mod}.mesonpy.libs", "plugins")
+                if os.path.isdir(plug):
+                    os.environ["NIXL_PLUGIN_DIR"] = plug
+                    break
         try:  # the published wheel (nixl-cu13) installs its API as nixl_cu13; the `nixl` meta package re-exports it
             from nixl._api import nixl_agent, nixl_agent_config, nixl_thread_sync_t
         except ImportError:
