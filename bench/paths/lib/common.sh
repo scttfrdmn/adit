@@ -17,6 +17,12 @@ if [[ -z ${CLIENT_INSTANCE-} ]]; then
     CLIENT_INSTANCE=$(curl -s -H "X-aws-ec2-metadata-token: $tok" http://169.254.169.254/latest/meta-data/instance-type)
 fi
 COMMIT=${COMMIT:-$(awk -F= '/^adit=/{print $2}' /var/lib/adit/versions 2>/dev/null)}
+# The DLAMI carries several CUDA toolkits, and ld.so resolves libcufile.so.0 from an older one
+# (12.8) ahead of the active toolkit's (13.2). NIXL's OBJ plugin (path F) then fails to load, since
+# 13.2's libcuobjclient needs symbols of 13.2's libcufile. KvikIO (paths B, C and D) loads libcufile
+# too. Put the active toolkit's libraries first for every path.
+CUDA_LIB=$(readlink -f /usr/local/cuda 2>/dev/null)/targets/$(uname -m)-linux/lib
+[[ -d $CUDA_LIB ]] && export LD_LIBRARY_PATH=$CUDA_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 log() { echo "[$(date -u +%FT%TZ)] $P $WORKLOAD: $*"; }
 aditctl region-check --bucket "$BUCKET" --region "$REGION" || { log "region check failed; refusing to run"; exit 1; }
 # Each drop's status line goes to ${OUT%.csv}.cold, one per cold rung, so every cold=1 row has its
