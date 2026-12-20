@@ -16,6 +16,14 @@ p5en.48xlarge. R1b is Mixtral-8x22B. Both were accepted on #24.
 - **`run.py`:** one path per process. It measures `LLM(...)` construction to the first token with
   host-wide counters, and checks every rank's weight checksums against a reference load.
   `--check logprobs` is the separate batch-invariant run that compares greedy logprobs.
+  - **`--manifest <checkpoint.jsonl>`** sets the row's `bytes` to the checkpoint size. On E it also gives the amplification, EFA bytes ÷ checkpoint: `slice=whole` moves every shard to every rank, which came to 8.0× on the block (#137).
+  - **`--log <file>`** names the file this run's stdout and stderr are appended to, e.g. `>>"$LOG" 2>&1`. From it, run.py reads:
+    - vLLM's per-rank "Model loading took … seconds", recorded as `weights_load_s`;
+    - `startup_s`, which is the time to first token minus `weights_load_s`;
+    - the adit loader's per-rank `bytes_fetched` and `s3_requests`, which go into the `s3_bytes` and `s3_requests` columns;
+    - the loader's `load_s` range across ranks.
+
+    Without it, a row can't separate the weight load from startup and compile. Those took 81–101 s on every path in the block, and varied by ~20 s between runs.
 
 ## Comparators
 Each runs at its best configuration (law 3):

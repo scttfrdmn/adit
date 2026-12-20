@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **R1 rows separate the weight load from startup (#163, #137).** `run.py --manifest` records the checkpoint size, and on E the amplification. `--log` reads back vLLM's per-rank weight-load time (`weights_load_s`), `startup_s`, and the adit loader's per-rank bytes, S3 requests and load time. In the block, E's lead over B was 17 s of weight load (26.1 s against 43.3 s), not the 35.5 s wall-clock gap: startup and compile took 81–101 s on every path.
 - **Paths compare at equal client, and D records its configuration and transport (#163).**
   - **All GPUs:** B, C, D and F read into every GPU by default (`DEVICES`, from `nvidia-smi`), as E does. The block's C and D rows, and its R4 B and F rows, read into GPU 0 only.
   - **D's operator state:** D refuses to measure without the operator's state file on the box, so `fs_gib`, `throughput`, `efa`, `dra` and `meta_import_s` reach every row. `ALLOW_NO_STATE=1` overrides.

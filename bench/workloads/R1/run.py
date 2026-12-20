@@ -29,6 +29,33 @@ PROMPTS = ["The three laws of thermodynamics are", "In 1000 Genomes data, a BAM 
            "Write a haiku about moving bytes into GPU memory:"]
 
 
+def load_stats(log, marker):
+    """vLLM's per-rank 'Model loading took ... seconds' and the adit loader's per-rank JSON, after marker."""
+    import re
+    try:
+        text = open(log, errors="replace").read()
+    except OSError:
+        return {}
+    i = text.rfind(marker)
+    text = text[i:] if i >= 0 else ""
+    out = {}
+    loads = [float(x) for x in re.findall(r"Model loading took [0-9.]+ GiB memory and ([0-9.]+) seconds", text)]
+    if loads:
+        out.update(weights_load_s=max(loads), ranks=len(loads))
+    ranks = []
+    for l in re.findall(r"adit-loader (\{.*\})", text):
+        try:
+            ranks.append(json.loads(l))
+        except ValueError:
+            pass
+    if ranks:
+        out.update(bytes_fetched=sum(r.get("bytes_fetched", 0) for r in ranks),
+                   s3_requests=sum(r.get("s3_requests", 0) for r in ranks),
+                   loader_load_s=(min(r.get("load_s", 0) for r in ranks), max(r.get("load_s", 0) for r in ranks)),
+                   loader_ranks=len(ranks))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--path", required=True, help="path letter for the row (A B C D E F)")
@@ -47,6 +74,9 @@ def main():
     ap.add_argument("--meta", action="append", default=[], help="k=v fixed columns")
     ap.add_argument("--schema", default="bench/schema/paths.csv")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--manifest", help="checkpoint manifest JSONL (sizes): the row's bytes, and the amplification base")
+    ap.add_argument("--log", help="file this run's combined stdout/stderr is appended to: vLLM's per-rank load time and "
+                    "the adit loader's per-rank stats are read back from it")
     a = ap.parse_args()
     if a.check == "logprobs":
         os.environ["VLLM_BATCH_INVARIANT"] = "1"
@@ -65,6 +95,8 @@ def main():
         kw["model_loader_extra_config"] = extra
 
     import adit  # host-wide counters (the same Window the other runners use): vLLM's workers are separate processes
+    marker = f"R1RUN-START {os.getpid()} {time.time():.6f}"
+    print(marker, flush=True)  # --log: everything after the last marker belongs to this run
     win = adit.Window("")
     r0, t0 = resource.getrusage(resource.RUSAGE_SELF), time.monotonic()
     llm = LLM(**kw)
@@ -102,6 +134,21 @@ def main():
             row["commit"] = next(l.split("=", 1)[1].strip() for l in open("/var/lib/adit/versions") if l.startswith("adit="))
         except (OSError, StopIteration):
             pass
+    ckpt = sum(json.loads(l)["size"] for l in open(a.manifest) if l.strip()) if a.manifest else None
+    load = load_stats(a.log, marker) if a.log else {}
+    efa = m["efa_rx_bytes"] if m["efa_rx_bytes"] is not None else 0
+    timing = []
+    if "weights_load_s" in load:
+        timing.append(f"weights_load_s={load['weights_load_s']:.3f} (vLLM 'Model loading took', max over {load['ranks']} ranks)")
+        timing.append(f"startup_s={t_first - load['weights_load_s']:.3f} (first token minus weight load: startup, compile, first token)")
+    elif a.log:
+        timing.append("weights_load_s=unavailable (no 'Model loading took' line after this run's marker)")
+    if "loader_load_s" in load:
+        timing.append(f"loader_load_s={load['loader_load_s'][0]:.3f}-{load['loader_load_s'][1]:.3f} over {load['loader_ranks']} ranks")
+    if ckpt and efa:
+        timing.append(f"amplification={efa / ckpt:.2f}x (efa_rx_bytes / checkpoint bytes)")
+    row.update({"bytes": ckpt if ckpt else "",
+                "s3_bytes": load.get("bytes_fetched", ""), "s3_requests": load.get("s3_requests", "")})
     row.update({"path": a.path, "workload": a.workload, "run": 1, "wall_s": f"{t_first:.3f}",
                 "host_cpu_s": f"{m['host_cpu_s']:.2f}" if m["host_cpu_s"] is not None else "unavailable",
                 "proc_cpu_s": f"{(r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime):.2f}",
@@ -110,7 +157,7 @@ def main():
                 "efa_rx_bytes": m["efa_rx_bytes"] if m["efa_rx_bytes"] is not None else 0,
                 "oracle": oracle if a.check == "none" else f"{oracle};logprobs={side['logprobs_sha256'][:16]}",
                 "config": f"load_format={fmt};tp={a.tp};" + ";".join(f"{k}={v}" for k, v in extra.items() if k != "proxies"),
-                "notes": ("reference load (no --ref): defines the per-tensor checksums; " if not a.ref else "") + f"init_s={t_init:.3f}; first_token_s={t_first:.3f}; host_cpu_s is host-wide over load to first token (includes vLLM workers, startup and compile); proc_cpu_s is the driver only"})
+                "notes": ("reference load (no --ref): defines the per-tensor checksums; " if not a.ref else "") + f"init_s={t_init:.3f}; first_token_s={t_first:.3f}; " + "".join(t + "; " for t in timing) + "host_cpu_s is host-wide over load to first token (includes vLLM workers, startup and compile); proc_cpu_s is the driver only"})
     new = not os.path.exists(a.out)
     with open(a.out, "a", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, lineterminator="\n")
