@@ -65,6 +65,10 @@ def main():
     ap.add_argument("--obj-gbps", type=int, default=100, help="nixlobj: OBJ backend throughput_target_gbps (sizes the CRT's connections)")
     ap.add_argument("--obj-crt-min", type=int, default=10 << 20, help="nixlobj: crtMinLimit (objects at least this large use the CRT client)")
     ap.add_argument("--runs", type=int, default=1)
+    ap.add_argument("--fill-events", default="auto",
+                    help="law 1 (#163): core-PMU DRAM-fill events (auto: by CPU vendor; empty disables)")
+    ap.add_argument("--fill-null-s", type=float, default=5.0,
+                    help="seconds of null window before the runs; its fill rate is netted out of each run (0 skips)")
     ap.add_argument("--buffer-gib", type=int, default=80, help="GPU memory per GPU per wave; objects are loaded in waves that fit")
     ap.add_argument("--schema", default="bench/schema/paths.csv")
     ap.add_argument("--meta", action="append", default=[], help="k=v fixed columns")
@@ -223,10 +227,27 @@ def main():
     if cur:
         waves.append(cur)
 
+    # Law-1 instrument (#163): the same core-PMU fills, null rate and DMA-side evidence as adit-get.
+    # An adit-py built before it has no law1_note; its rows say so instead of omitting the field.
+    law1 = hasattr(adit, "law1_note")
+    fill = adit.resolve_fill_events(a.fill_events) if law1 else ""
+    null_bps = adit.fill_null_rate(fill, a.fill_null_s) if law1 else None
+
     def merge(acc, m):
-        for k in ("host_cpu_s", "proc_cpu_s", "host_mem_read_bytes", "host_mem_write_bytes", "efa_rx_bytes"):
-            acc[k] = None if acc.get(k, 0) is None or m[k] is None else acc.get(k, 0) + m[k]
+        # A sum is reported only if every wave measured it (a missing wave would undercount).
+        for k in ("host_cpu_s", "proc_cpu_s", "host_mem_read_bytes", "host_mem_write_bytes", "efa_rx_bytes",
+                  "cpu_dram_fill_bytes", "page_cache_delta_bytes", "wall_s"):
+            acc[k] = None if acc.get(k, 0) is None or m.get(k) is None else acc.get(k, 0) + m[k]
+        acc["vm_pinned_kb"] = max((v for v in (acc.get("vm_pinned_kb"), m.get("vm_pinned_kb")) if v is not None),
+                                  default=None)
+        acc["mrs"] = m.get("mrs") or acc.get("mrs")
         acc["perf_note"] = m["perf_note"] or acc.get("perf_note", "")
+
+    def law1_note(m):
+        if not law1:
+            return "law1: adit-py has no fill events (rebuild adit-py)"
+        return adit.law1_note(m["cpu_dram_fill_bytes"], m["wall_s"] or 0.0, null_bps, m["page_cache_delta_bytes"],
+                              m["vm_pinned_kb"], m["mrs"])
 
     for run in range(1, a.runs + 1):
         secs, m, notes, bad = 0.0, {}, [], 0
@@ -237,7 +258,7 @@ def main():
                     bufs.append(cp.zeros(o["size"], dtype=cp.uint8))
             for d in devices:
                 cp.cuda.Device(d).synchronize()
-            w = adit.Window("")
+            w = adit.Window("", fill) if law1 else adit.Window("")
             t0 = time.monotonic()
             with ThreadPoolExecutor(max_workers=a.concurrency) as ex:
                 got = list(ex.map(lambda ob: read(ob[0][0], ob[1]), zip(wave, bufs)))
@@ -289,7 +310,8 @@ def main():
                       f"mode={a.mode};compat={a.compat};threads={a.threads or 'default'};"
                       f"task_size_mib={a.task_size_mib or 'default'};concurrency={a.concurrency};waves={len(waves)};"
                       f"devices={' '.join(map(str, devices))}",
-            "notes": "; ".join(notes + ([m["perf_note"]] if m["perf_note"] else []) + ([consumer.note()] if consumer else [])),
+            "notes": "; ".join(notes + ([m["perf_note"]] if m["perf_note"] else []) + [law1_note(m)] +
+                               ([consumer.note()] if consumer else [])),
         })
         line = ",".join(f'"{v}"' if "," in str(v) else str(v) for v in (row[c] for c in cols))
         print(line)

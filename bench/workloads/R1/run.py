@@ -71,6 +71,9 @@ def main():
     ap.add_argument("--check", choices=["none", "logprobs"], default="none")
     ap.add_argument("--ref", help="reference checksums JSON (from a safetensors load) for the oracle")
     ap.add_argument("--workload", default="R1a")
+    ap.add_argument("--fill-events", default="auto",
+                    help="law 1 (#163): core-PMU DRAM-fill events (auto: by CPU vendor; empty disables)")
+    ap.add_argument("--fill-null-s", type=float, default=5.0, help="seconds of null window before the load (0 skips)")
     ap.add_argument("--meta", action="append", default=[], help="k=v fixed columns")
     ap.add_argument("--schema", default="bench/schema/paths.csv")
     ap.add_argument("--out", required=True)
@@ -95,9 +98,13 @@ def main():
         kw["model_loader_extra_config"] = extra
 
     import adit  # host-wide counters (the same Window the other runners use): vLLM's workers are separate processes
+    # Law 1 (#163): host-wide core-PMU fills with a null rate, as gpuload and adit-get report them.
+    law1 = hasattr(adit, "law1_note")
+    fill = adit.resolve_fill_events(a.fill_events) if law1 else ""
+    null_bps = adit.fill_null_rate(fill, a.fill_null_s) if law1 else None
     marker = f"R1RUN-START {os.getpid()} {time.time():.6f}"
     print(marker, flush=True)  # --log: everything after the last marker belongs to this run
-    win = adit.Window("")
+    win = adit.Window("", fill) if law1 else adit.Window("")
     r0, t0 = resource.getrusage(resource.RUSAGE_SELF), time.monotonic()
     llm = LLM(**kw)
     t_init = time.monotonic() - t0
@@ -137,6 +144,11 @@ def main():
     ckpt = sum(json.loads(l)["size"] for l in open(a.manifest) if l.strip()) if a.manifest else None
     load = load_stats(a.log, marker) if a.log else {}
     efa = m["efa_rx_bytes"] if m["efa_rx_bytes"] is not None else 0
+    # VmPin and MRs are per process, and vLLM's workers are other processes: the driver's would read
+    # as zero pinning, so they are left unmeasured here. Fills and the page cache are host-wide.
+    law1_note = (adit.law1_note(m["cpu_dram_fill_bytes"], m["wall_s"], null_bps, m["page_cache_delta_bytes"], None, None)
+                 + " (fills host-wide over load to first token, startup included)"
+                 if law1 else "law1: adit-py has no fill events (rebuild adit-py)")
     timing = []
     if "weights_load_s" in load:
         timing.append(f"weights_load_s={load['weights_load_s']:.3f} (vLLM 'Model loading took', max over {load['ranks']} ranks)")
@@ -157,7 +169,7 @@ def main():
                 "efa_rx_bytes": m["efa_rx_bytes"] if m["efa_rx_bytes"] is not None else 0,
                 "oracle": oracle if a.check == "none" else f"{oracle};logprobs={side['logprobs_sha256'][:16]}",
                 "config": f"load_format={fmt};tp={a.tp};" + ";".join(f"{k}={v}" for k, v in extra.items() if k != "proxies"),
-                "notes": ("reference load (no --ref): defines the per-tensor checksums; " if not a.ref else "") + f"init_s={t_init:.3f}; first_token_s={t_first:.3f}; " + "".join(t + "; " for t in timing) + "host_cpu_s is host-wide over load to first token (includes vLLM workers, startup and compile); proc_cpu_s is the driver only"})
+                "notes": ("reference load (no --ref): defines the per-tensor checksums; " if not a.ref else "") + f"init_s={t_init:.3f}; first_token_s={t_first:.3f}; " + "".join(t + "; " for t in timing) + "host_cpu_s is host-wide over load to first token (includes vLLM workers, startup and compile); proc_cpu_s is the driver only; " + law1_note})
     new = not os.path.exists(a.out)
     with open(a.out, "a", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, lineterminator="\n")

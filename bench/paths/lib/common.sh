@@ -29,6 +29,27 @@ CUDA_LIB=$(readlink -f /usr/local/cuda 2>/dev/null)/targets/$(uname -m)-linux/li
 [[ -d $CUDA_LIB ]] && export LD_LIBRARY_PATH=$CUDA_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 log() { echo "[$(date -u +%FT%TZ)] $P $WORKLOAD: $*"; }
 aditctl region-check --bucket "$BUCKET" --region "$REGION" || { log "region check failed; refusing to run"; exit 1; }
+# Law 1 (#163): the counters' core-PMU fill events (gpuload, adit-get) need system-wide perf, and the
+# client AMI ships perf_event_paranoid=4. hack/install.sh sets -1; boxes set up before it get it here.
+PERF_PARANOID=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null)
+if [[ $PERF_PARANOID != -1 ]]; then
+    sudo -n sysctl -qw kernel.perf_event_paranoid=-1 || log "WARNING: perf_event_paranoid=$PERF_PARANOID and sysctl failed: fills will be n/a" >&2
+    PERF_PARANOID=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null)
+fi
+# Law 1 (#31, #163): the host's RDMA memory registrations while this runner lives, every MR_SNAP_S
+# seconds (0 disables), one line {"t": unix, "mrs": <rdma -j -d res show mr>} to ${OUT%.csv}.mr.jsonl.
+# Which buffers each path registers, and how large, is the DMA side of the zero-copy evidence.
+MR_SNAP_S=${MR_SNAP_S:-10}
+if [[ $MR_SNAP_S != 0 && -z ${MR_SNAP_PID-} ]] && command -v rdma >/dev/null; then
+    (
+        while kill -0 $$ 2>/dev/null; do
+            mrs=$(sudo -n rdma -j -d res show mr 2>/dev/null || rdma -j res show mr 2>/dev/null)
+            printf '{"t": %s, "mrs": %s}\n' "$(date +%s)" "${mrs:-null}"
+            sleep "$MR_SNAP_S"
+        done
+    ) >>"${OUT%.csv}.mr.jsonl" 2>/dev/null &
+    MR_SNAP_PID=$!
+fi
 # Each drop's status line goes to ${OUT%.csv}.cold, one per cold rung, so every cold=1 row has its
 # evidence (#70); a failed drop is also logged to stderr.
 cold() {
@@ -46,4 +67,4 @@ cold() {
 CONSUME_ARGS=()
 [[ -n ${CONSUME-} ]] && CONSUME_ARGS=(--consume "$CONSUME" --consume-out "${OUT%.csv}.consume.jsonl" ${BAI_DIR:+--bai-dir "$BAI_DIR"})
 META=(--meta "path=$P" --meta "workload=$WORKLOAD" --meta "cold=$COLD" --meta "client_instance=$CLIENT_INSTANCE" --meta "commit=$COMMIT")
-log "runs=$RUNS cold=$COLD region=$REGION bucket=$BUCKET out=$OUT commit=$COMMIT"
+log "runs=$RUNS cold=$COLD region=$REGION bucket=$BUCKET out=$OUT commit=$COMMIT perf_event_paranoid=$PERF_PARANOID mr_snap_s=$MR_SNAP_S"
