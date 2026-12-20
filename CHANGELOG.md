@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`hack/roofline.sh` keeps all of the client's samples (#155).** SSM RunCommand returns at most about 24,000 characters, which cut the block's sample files at 666 of about 1,525 lines, before the writes began, so `peak_gbps_0.5s` came out 0. The client now summarises its own samples, and `RAW_S3` keeps the raw file. The sampler reads each EFA counter with one `pread` instead of forking a `cat`, which holds the period at 50 ms instead of about 133 ms. The CSV gains `peak_gbps_1s`, `active_s`, `client_bytes` and `sample_ms`.
+- **`bench/workloads/R1/run.py`:**
+  - The commit falls back to `/var/lib/adit/versions`, as in `bench/paths/lib/common.sh`; S3-staged trees have no `.git`, so the block's R1a rows had an empty commit.
+  - A reference load (no `--ref`) writes oracle `n/a`, not `unchecked`.
+  - Rows end in LF.
 - **Path D's GDS preflight recognises GDS 1.17** (#137). gdscheck now lists Lustre as `DDN EXAScaler : nvfs`, not `Supported`. `gdsprobe.py` imports `kvikio.cufile_driver` explicitly, which KvikIO 26.12 requires. Both had made the preflight refuse to measure on the p5e although GDS was active.
 - **Path D client setup works offline:** with `FSX_TOOLS_S3`, `D/run.sh setup` installs the Lustre client debs for the running kernel and AWS's EFA setup archive from the bench bucket, instead of the FSx apt repository and the guide, which private-only boxes can't reach (#137).
 - **CLAUDE.md:** the shared 8×H200 capacity block runs in us-west-2c (p5e.48xlarge) with the bucket `scttfrdmn-adit-bench-usw2`. It is the one exception to `--region us-east-1` (#137).
@@ -52,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Block results (#137):** `bench/results/paths-blk-usw2.csv` holds 68 rows from the 8×H200 block (p5e.48xlarge, us-west-2c, 2026-12-20): the E ladder, ceiling, idle98 off and on, the path B sweep, path C, R4 delivery, R1a and path D. `bench/results/fetch-blk-usw2.csv` holds the CRT fetch on the GPU host.
 - **`hack/roofline.sh`: the client's EFA write-only ingest ceiling (#155).** Every proxy writes host DRAM into its own GPU at once with the NIXL-only probes (no S3), all starting at the same instant. The rate is the client's summed `rdma_write_recv_bytes`, sampled about every 50 ms, peak over 0.5 s; per-device deltas show the rails used.
 - **`adit.Client.get_many(reqs, concurrency=32)`** fetches many `(path, url, start, end, dest_offset)` ranges concurrently into the client's buffer, in order, and raises on the first failure. The R1 vLLM loader uses it to fetch a rank's tensors (#137).
 - **R1's vLLM loader and run driver (#137).** `bench/workloads/R1/adit_vllm` is a vLLM general plugin that adds `--load-format adit`: each tensor-parallel rank fetches its checkpoint tensors from S3 into its GPU through `adit.Client.get_many`, in waves through a registered staging buffer (`slice=whole` or `rows`). `bench/workloads/R1/run.py` times `LLM(...)` to the first token with host-wide counters, checks every rank's weight checksums against a reference load, and has a separate batch-invariant logprob check. It targets vLLM 0.35.0. Not yet run; it needs PR #145.

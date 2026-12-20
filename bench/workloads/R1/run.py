@@ -78,7 +78,8 @@ def main():
 
     sums = llm.collective_rpc("compute_weight_checksums")
     side["checksums"] = sums
-    oracle = "unchecked"
+    # Without --ref this load is the reference: it defines the checksums later rows are held to.
+    oracle = "n/a"
     if a.ref:
         ref = json.load(open(a.ref))["checksums"]
         oracle = "ok" if json.dumps(ref, sort_keys=True) == json.dumps(sums, sort_keys=True) else "MISMATCH"
@@ -95,6 +96,12 @@ def main():
     for kv in a.meta:
         k, v = kv.split("=", 1)
         row[k] = v
+    if not row.get("commit"):
+        # Same source as bench/paths/lib/common.sh: S3-staged trees carry no .git.
+        try:
+            row["commit"] = next(l.split("=", 1)[1].strip() for l in open("/var/lib/adit/versions") if l.startswith("adit="))
+        except (OSError, StopIteration):
+            pass
     row.update({"path": a.path, "workload": a.workload, "run": 1, "wall_s": f"{t_first:.3f}",
                 "host_cpu_s": f"{m['host_cpu_s']:.2f}" if m["host_cpu_s"] is not None else "unavailable",
                 "proc_cpu_s": f"{(r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime):.2f}",
@@ -103,15 +110,15 @@ def main():
                 "efa_rx_bytes": m["efa_rx_bytes"] if m["efa_rx_bytes"] is not None else 0,
                 "oracle": oracle if a.check == "none" else f"{oracle};logprobs={side['logprobs_sha256'][:16]}",
                 "config": f"load_format={fmt};tp={a.tp};" + ";".join(f"{k}={v}" for k, v in extra.items() if k != "proxies"),
-                "notes": f"init_s={t_init:.3f}; first_token_s={t_first:.3f}; host_cpu_s is host-wide over load to first token (includes vLLM workers, startup and compile); proc_cpu_s is the driver only"})
+                "notes": ("reference load (no --ref): defines the per-tensor checksums; " if not a.ref else "") + f"init_s={t_init:.3f}; first_token_s={t_first:.3f}; host_cpu_s is host-wide over load to first token (includes vLLM workers, startup and compile); proc_cpu_s is the driver only"})
     new = not os.path.exists(a.out)
     with open(a.out, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=cols)
+        w = csv.DictWriter(f, fieldnames=cols, lineterminator="\n")
         if new:
             w.writeheader()
         w.writerow(row)
     print(json.dumps({k: side[k] for k in ("path", "load_format", "init_s", "first_token_s")} | {"oracle": oracle}))
-    return 0 if oracle in ("ok", "unchecked") else 1
+    return 0 if oracle in ("ok", "n/a") else 1
 
 
 if __name__ == "__main__":
