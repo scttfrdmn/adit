@@ -16,7 +16,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use adit_client::counters::Window;
+use adit_client::counters::{Window, fill_null_rate, law1_note, resolve_fill_events};
 use adit_client::csvrow::Row;
 use adit_client::gpu::Gpu;
 use adit_client::nixl::ClientAgent;
@@ -75,6 +75,15 @@ struct Args {
     /// perf events counting memory-controller reads and writes; empty disables.
     #[arg(long, default_value = "")]
     perf_events: String,
+    /// Core-PMU events counting DRAM fills by the CPUs (law 1, #163); `auto` picks this host's
+    /// vendor's set, empty disables. Reported in notes as `cpu_dram_fill_bytes`, never as
+    /// host_mem_*: they miss DMA into host memory and writebacks.
+    #[arg(long, default_value = "auto")]
+    fill_events: String,
+    /// Seconds of null window (nothing transferring) before the runs, whose fill rate is netted out
+    /// of each run's fills; 0 skips it.
+    #[arg(long, default_value_t = 5.0)]
+    fill_null_s: f64,
     /// Append rows here (header written if the file is new); always echoed to stdout.
     #[arg(long)]
     out: Option<String>,
@@ -268,8 +277,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     println!("{}", Row::from_schema(&a.schema)?.header());
 
+    let fill = resolve_fill_events(&a.fill_events);
+    let null_bps = fill_null_rate(&fill, a.fill_null_s);
     let mut any_bad = false;
     for run in 1..=a.runs {
+        // A run's fills and page-cache delta are reported only if every wave counted them.
+        let (mut fill_b, mut fill_wall, mut cache_d) = (Some(0u64), 0f64, Some(0i64));
+        let (mut pinned, mut mrs) = (None::<u64>, None::<(usize, u64)>);
         let (mut wall, mut bytes, mut s3_requests, mut objects) = (Duration::ZERO, 0u64, 0u64, 0usize);
         let (mut host_cpu, mut proc_cpu, mut efa_rx) = (0f64, 0f64, 0u64);
         let mut host_ticks = 0f64;
@@ -286,7 +300,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             for (g, b) in gpus.iter().zip(bufs.iter_mut()) {
                 g.zero(b)?;
             }
-            let win = Window::start(&a.perf_events);
+            let win = Window::start_with(&a.perf_events, &fill);
             let t0 = Instant::now();
             let segs = wave.iter().enumerate().flat_map(|(w, (i, segs))| segs.iter().map(move |sg| (w, *i, sg)));
             let results: Vec<_> = futures::stream::iter(segs.map(|(w, i, sg)| {
@@ -328,6 +342,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => mem_ok = false,
             }
             perf_note = m.perf_note.clone();
+            fill_b = fill_b.zip(m.cpu_dram_fill_bytes).map(|(a, b)| a + b);
+            fill_wall += m.wall_s;
+            cache_d = cache_d.zip(m.page_cache_delta_bytes).map(|(a, b)| a + b);
+            pinned = pinned.max(m.vm_pinned_kb);
+            mrs = m.mrs.or(mrs);
             for (d, v) in m.placed_by_dev() {
                 *rails.entry(d).or_default() += v;
             }
@@ -420,6 +439,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !perf_note.is_empty() {
             notes.push(perf_note);
         }
+        notes.push(law1_note(fill_b, fill_wall, null_bps, cache_d, pinned, mrs));
         let mut row = Row::from_schema(&a.schema)?;
         for kv in &a.meta {
             let (k, v) = kv.split_once('=').ok_or_else(|| format!("--meta {kv:?} is not k=v"))?;
