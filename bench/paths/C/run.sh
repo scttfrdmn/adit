@@ -219,7 +219,7 @@ for fs in $MOUNTS; do
             cold
             tmp=$(mktemp "${TMPDIR:-/tmp}/adit-C.XXXXXX.csv")
             $PY bench/paths/lib/gpuload.py --mode cufile --compat on --dir "$MNT/$fs" --manifest "$MANIFEST" \
-                --threads "$th" --task-size-mib "$ts" --concurrency "$cc" --region "$REGION" \
+                --threads "$th" --task-size-mib "$ts" --concurrency "$cc" --devices "$DEVICES" --region "$REGION" \
                 "${META[@]}" --out "$tmp" | tail -1 | sed "s/^/$fs r$r /"
             st=${PIPESTATUS[0]}
             if [[ $fs == lith ]]; then

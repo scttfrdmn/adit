@@ -27,12 +27,12 @@ for loader in $LOADERS; do
         for th in $KVIKIO_THREADS; do for ts in $TASK_MIB; do
             cold
             $PY bench/paths/lib/gpuload.py --mode remotefile --plan "$PLAN" --threads "$th" --task-size-mib "$ts" \
-                --concurrency "$CONCURRENCY" --region "$REGION" --runs "$RUNS" "${META[@]}" --out "$OUT" | tail -n +2
+                --concurrency "$CONCURRENCY" --devices "$DEVICES" --region "$REGION" --runs "$RUNS" "${META[@]}" --out "$OUT" | tail -n +2
         done; done
     else
         cold
         $PY bench/paths/lib/gpuload.py --mode s3connector --manifest "$PLAN" --concurrency "$CONCURRENCY" \
-            --region "$REGION" --runs "$RUNS" "${META[@]}" --out "$OUT" | tail -n +2
+            --devices "$DEVICES" --region "$REGION" --runs "$RUNS" "${META[@]}" --out "$OUT" | tail -n +2
     fi
 done
 log "done: $OUT"

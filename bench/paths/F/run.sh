@@ -29,7 +29,7 @@ $PY -c 'import nixl_cu13._api' 2>/dev/null || $PY -c 'import nixl._api' 2>/dev/n
 for g in $OBJ_GBPS; do for c in $CHUNK_MIB; do for n in $CONCURRENCY; do
     cold
     $PY bench/paths/lib/gpuload.py --mode nixlobj --manifest "$PLAN" --obj-gbps "$g" --obj-chunk-mib "$c" \
-        --concurrency "$n" --region "$REGION" --runs "$RUNS" "${META[@]}" --out "$OUT" | tail -n +2
+        --concurrency "$n" --devices "$DEVICES" --region "$REGION" --runs "$RUNS" "${META[@]}" --out "$OUT" | tail -n +2
     rc=${PIPESTATUS[0]}
     [[ $rc == 0 ]] || { log "FAILED: gpuload nixlobj exit $rc (gbps=$g chunk=$c concurrency=$n)"; exit 1; }
 done; done; done

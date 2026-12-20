@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Paths compare at equal client, and D records its configuration and transport (#163).**
+  - **All GPUs:** B, C, D and F read into every GPU by default (`DEVICES`, from `nvidia-smi`), as E does. The block's C and D rows, and its R4 B and F rows, read into GPU 0 only.
+  - **D's operator state:** D refuses to measure without the operator's state file on the box, so `fs_gib`, `throughput`, `efa`, `dra` and `meta_import_s` reach every row. `ALLOW_NO_STATE=1` overrides.
+  - **D's transport:** each pass records deltas of the client's EFA device counters (`rx_bytes`, `recv_bytes`, `rdma_read_bytes`, `rdma_write_recv_bytes`), the ENA interface's `rx_bytes`, and LNet's per-network receive counts. The verdict is `transport=efa`, `ena` or `unresolved`. The block's D rows read 0 on `rdma_write_recv_bytes` with `lnet=efa`, which left the EFA path unconfirmed.
 - **`hack/roofline.sh` keeps all of the client's samples (#155).** SSM RunCommand returns at most about 24,000 characters, which cut the block's sample files at 666 of about 1,525 lines, before the writes began, so `peak_gbps_0.5s` came out 0. The client now summarises its own samples, and `RAW_S3` keeps the raw file. The sampler reads each EFA counter with one `pread` instead of forking a `cat`, which holds the period at 50 ms instead of about 133 ms. The CSV gains `peak_gbps_1s`, `active_s`, `client_bytes` and `sample_ms`.
 - **`bench/workloads/R1/run.py`:**
   - The commit falls back to `/var/lib/adit/versions`, as in `bench/paths/lib/common.sh`; S3-staged trees have no `.git`, so the block's R1a rows had an empty commit.
