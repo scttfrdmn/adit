@@ -10,7 +10,8 @@
 # Run on a box from the client AMI, on the full-host size of the GPU host's CPU family (non-metal,
 # like the GPU host): c6a.48xlarge (EPYC 7R13, as p5e) and c7i.48xlarge (Sapphire Rapids, as p5en).
 # It records perf_event_paranoid, the PMUs the kernel exposes, and every memory-controller event
-# perf lists. Then, for each candidate event set, it counts three windows:
+# perf lists. Then, for each candidate event set (the uncore memory-controller sets, plus a core-PMU
+# set per vendor that serves as the positive control), it counts three windows:
 #   null   sleep 5
 #   write  dd 16 GiB from /dev/zero into tmpfs (>= 16 GiB of DRAM writes: page zeroing and the copy)
 #   read   dd the same 16 GiB from tmpfs to /dev/null (>= 16 GiB of DRAM reads)
@@ -75,6 +76,16 @@ declare -A SETS=(
     [intel_alias]="unc_m_cas_count.rd,unc_m_cas_count.wr"
     [amd_umc]="amd_umc/umc_cas_cmd.rd/,amd_umc/umc_cas_cmd.wr/"
 )
+# Core-PMU sets: the positive control (they open wherever the core PMU does, so a set that sees the
+# 16 GiB shows the windows work), and a candidate fallback that counts DRAM traffic the cores cause:
+# fills from DRAM (AMD) or L3 misses (Intel), and on Intel dirty L2 evictions. NIC DMA into host memory is not core
+# traffic and is not counted by these. 64 B per count.
+case $(lscpu | sed -n 's/^Vendor ID: *//p') in
+    # Offcore-response (ocr.*) events need MSRs a KVM guest does not get (ENXIO on c7i.48xlarge,
+    # 2026-12-20); the architectural LLC-miss event and L2 dirty evictions open.
+    GenuineIntel) SETS[intel_core]="longest_lat_cache.miss,l2_lines_out.non_silent" ;;
+    AuthenticAMD) SETS[amd_core]="ls_any_fills_from_sys.mem_io_local,ls_any_fills_from_sys.mem_io_remote,l2_pf_miss_l2_l3" ;;
+esac
 listed=$(grep -E 'dram_channel_data_controller|cas_count|umc_cas' "$O/mem-events.txt" | head -16 | paste -sd, -)
 [[ -n $listed ]] && SETS[listed]=$listed
 
@@ -87,6 +98,7 @@ window() { # window <set> <name> <cmd...>: counters.rs's invocation around one c
     "$@" >/dev/null 2>&1
     sudo pkill -INT -P "$pid" perf 2>/dev/null || sudo kill -INT "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
+    [[ -s $f ]] || { echo "$name seen=0 rd=0 wr=0 total=0 unsupported: perf did not open the set"; return; }
     # bytes as counters.rs bins them (read / write by name), plus the sum of every count.
     awk -F, -v name="$name" '!/^#/ && NF > 2 {
         if ($1 !~ /^[0-9.]+$/) { bad = bad " " $3 "=" $1; next }
