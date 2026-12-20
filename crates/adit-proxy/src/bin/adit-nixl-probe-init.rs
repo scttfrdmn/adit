@@ -58,6 +58,16 @@ struct Args {
     /// Seconds to keep retrying the connection to each round's target.
     #[arg(long, default_value_t = 600)]
     connect_wait_s: u64,
+    /// Unix time (seconds, fractional) at which round 1's first write is posted, after this agent has
+    /// loaded the target's metadata. Several initiators given the same instant then write
+    /// concurrently even when their agent setup takes different times (#155: the roofline's pairs
+    /// overlapped only partly without it). A start already past is reported as `late_s`, not fatal.
+    #[arg(long)]
+    start_at: Option<f64>,
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
 /// Connect to `target`, retrying until it listens or `wait` passes (each round's target is a new
@@ -184,6 +194,18 @@ async fn one_round(
         println!("TARGET {}", verdict.trim());
         return Ok(verdict.contains("PASS"));
     }
+    // Barrier: the agent and its metadata are ready; wait for the common start (round 1 only).
+    let mut late_s = 0.0;
+    if let (Some(at), 1) = (a.start_at, round) {
+        let wait = at - unix_now();
+        if wait > 0.0 {
+            tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
+        } else {
+            late_s = -wait;
+            eprintln!("# start-at missed by {late_s:.3}s (agent setup finished after the barrier)");
+        }
+    }
+    let start_wall = unix_now();
     let t0 = Instant::now();
     let results: Vec<_> = futures::stream::iter(held.iter().map(|(i, n, s)| {
         let (writer, remote) = (writer, &remote);
@@ -197,13 +219,15 @@ async fn one_round(
     .collect()
     .await;
     let secs = t0.elapsed().as_secs_f64();
+    let end_wall = unix_now();
     let failed = results.iter().filter(|r| r.is_err()).count();
     if let Some(Err(e)) = results.iter().find(|r| r.is_err()) {
         eprintln!("# first write error: {e}");
     }
     writeln!(conn, "composite {composite} bytes {total} secs {secs:.6} failed {failed}")?;
     println!(
-        "INIT bytes={total} chunk={chunk} concurrency={} secs={secs:.3} gbps={:.2} failed={failed} composite={composite}",
+        "INIT bytes={total} chunk={chunk} concurrency={} secs={secs:.3} gbps={:.2} failed={failed} composite={composite} \
+         start_wall={start_wall:.6} end_wall={end_wall:.6} late_s={late_s:.3}",
         a.concurrency,
         total as f64 * 8.0 / secs / 1e9
     );

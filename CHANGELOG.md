@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The roofline's pairs write at one instant (#155).** `adit-nixl-probe-init --start-at <unix time>` holds round 1's first write until that instant, after the agent is set up and the target's metadata loaded, and its `INIT` line adds `start_wall`, `end_wall` and `late_s`. On the block, setup differed by a second or more between pairs, so the eight writes overlapped only partly and the wall-clock span mostly measured setup. `hack/roofline.sh` passes one instant to every initiator (`LEAD_S`, default 60 s after launch) and takes the span from the probes' own clocks; the CSV gains `span_source` and `max_late_s`. `START_AT=0` keeps the old behaviour for probe binaries built before the flag.
 - **R1 rows separate the weight load from startup (#163, #137).** `run.py --manifest` records the checkpoint size, and on E the amplification. `--log` reads back vLLM's per-rank weight-load time (`weights_load_s`), `startup_s`, and the adit loader's per-rank bytes, S3 requests and load time. In the block, E's lead over B was 17 s of weight load (26.1 s against 43.3 s), not the 35.5 s wall-clock gap: startup and compile took 81–101 s on every path.
 - **Paths compare at equal client, and D records its configuration and transport (#163).**
   - **All GPUs:** B, C, D and F read into every GPU by default (`DEVICES`, from `nvidia-smi`), as E does. The block's C and D rows, and its R4 B and F rows, read into GPU 0 only.

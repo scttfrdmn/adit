@@ -8,10 +8,15 @@
 # device; forking a cat per device per sample stretched the period to ~133 ms), and the roofline is
 # the peak over a 0.5 s window. The client summarises its own samples: SSM RunCommand returns at most
 # about 24,000 characters, which cut the first run's sample files at 666 lines (#155). Set RAW_S3 to an
-# s3:// prefix to keep the raw samples. Per-pair agent setup varies by a second or more, so a
-# wall-clock span would mostly measure that. Per-device deltas show which rails carried the bytes.
+# s3:// prefix to keep the raw samples. Per-pair agent setup (connect, metadata, registering MIB of
+# DRAM) varies by a second or more, so every initiator gets the same `--start-at` instant, LEAD_S
+# seconds after launch, and posts its first write only then; the span is taken from the probes' own
+# start_wall/end_wall, from the first write posted to the last completed. A pair whose setup ran past
+# the barrier reports late_s > 0 (column max_late_s) and its writes did not fully overlap. START_AT=0
+# drops the flag for probe binaries built before it and falls back to the shell's wall clock, which
+# includes setup. Per-device deltas show which rails carried the bytes.
 #
-#   ADIT_SPAWN=... bash hack/roofline.sh <client-box> <client-ip> <proxy-box>... [MIB=32768 INFL=64 RUNS=3]
+#   ADIT_SPAWN=... bash hack/roofline.sh <client-box> <client-ip> <proxy-box>... [MIB=32768 INFL=64 RUNS=3 LEAD_S=60]
 #
 # adit-proxy must be stopped on the proxies (the probes use the EFA devices themselves; health.sh does
 # the same). Writes bench/runs/roofline-<utc>/roofline.csv plus raw per-pair lines.
@@ -19,7 +24,7 @@ set +e
 set -uo pipefail
 echo "opts=$-"
 CLIENT=$1 CIP=$2; shift 2; PROXIES=("$@")
-MIB=${MIB:-32768} INFL=${INFL:-64} RUNS=${RUNS:-3}
+MIB=${MIB:-32768} INFL=${INFL:-64} RUNS=${RUNS:-3} LEAD_S=${LEAD_S:-60} START_AT=${START_AT:-1}
 SPAWN=${ADIT_SPAWN:-spawn} RAW_S3=${RAW_S3-}
 OUT=${OUT:-bench/runs/roofline-$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$OUT"
@@ -28,7 +33,7 @@ SAMPLER_B64=aW1wb3J0IGdsb2IsIG9zLCBzeXMsIHRpbWUKZmRzID0gW29zLm9wZW4ocCwgb3MuT19S
 SUMMARY_B64=aW1wb3J0IHN5cwpzID0gW3R1cGxlKG1hcChmbG9hdCwgbC5zcGxpdCgpKSkgZm9yIGwgaW4gb3BlbihzeXMuYXJndlsxXSkgaWYgbGVuKGwuc3BsaXQoKSkgPT0gMl0KY2ggPSBbaSBmb3IgaSBpbiByYW5nZSgxLCBsZW4ocykpIGlmIHNbaV1bMV0gIT0gc1tpIC0gMV1bMV1dCmRlZiBwZWFrKHcpOgogICAgcCwgaiA9IDAuMCwgMAogICAgZm9yIGkgaW4gcmFuZ2UobGVuKHMpKToKICAgICAgICB3aGlsZSBqIDwgbGVuKHMpIGFuZCBzW2pdWzBdIC0gc1tpXVswXSA8IHc6IGogKz0gMQogICAgICAgIGlmIGogPCBsZW4ocyk6IHAgPSBtYXgocCwgKHNbal1bMV0gLSBzW2ldWzFdKSAqIDggLyAoc1tqXVswXSAtIHNbaV1bMF0pIC8gMWU5KQogICAgcmV0dXJuIHAKZHQgPSBzb3J0ZWQoc1tpXVswXSAtIHNbaSAtIDFdWzBdIGZvciBpIGluIHJhbmdlKDEsIGxlbihzKSkpIG9yIFswLjBdCmFjdCA9IHNbY2hbLTFdXVswXSAtIHNbY2hbMF0gLSAxXVswXSBpZiBjaCBlbHNlIDAuMApwcmludChmIlNVTU1BUlkgbj17bGVuKHMpfSBkdF9tZWRfbXM9e2R0W2xlbihkdCkgLy8gMl0gKiAxZTM6LjBmfSBieXRlcz17aW50KHNbLTFdWzFdIC0gc1swXVsxXSkgaWYgcyBlbHNlIDB9IGFjdGl2ZV9zPXthY3Q6LjNmfSBwZWFrMDU9e3BlYWsoMC41KTouMmZ9IHBlYWsxPXtwZWFrKDEuMCk6LjJmfSBwZWFrMj17cGVhaygyLjApOi4yZn0iKQo=
 crx='for d in /sys/class/infiniband/*; do echo $(basename $d) $(cat $d/ports/1/hw_counters/rdma_write_recv_bytes); done'
 N=${#PROXIES[@]}
-echo "run,pairs,mib_per_pair,inflight,total_bytes,span_s,gbps_span,peak_gbps_0.5s,peak_gbps_1s,active_s,client_bytes,sample_ms,min_pair_gbps,max_pair_gbps,failed,client_rails_used" >"$OUT/roofline.csv"
+echo "run,pairs,mib_per_pair,inflight,total_bytes,span_s,gbps_span,peak_gbps_0.5s,peak_gbps_1s,active_s,client_bytes,sample_ms,min_pair_gbps,max_pair_gbps,failed,client_rails_used,span_source,max_late_s" >"$OUT/roofline.csv"
 for p in "${PROXIES[@]}"; do on "$p" "pkill -x adit-proxy; true" >/dev/null & done; wait
 for run in $(seq 1 "$RUNS"); do
     on "$CLIENT" "pkill -f 'adit-nixl-probe-targe[t]'; true" >/dev/null
@@ -36,9 +41,13 @@ for run in $(seq 1 "$RUNS"); do
     # pkill in its own call: a command line that also starts the sampler would match its own shell.
     on "$CLIENT" "pkill -f '[r]l-sample.py'; true" >/dev/null
     on "$CLIENT" "echo $SAMPLER_B64 | base64 -d >/tmp/rl-sample.py; echo $SUMMARY_B64 | base64 -d >/tmp/rl-summary.py; bgrun -o /tmp/rl-sample-$run.err python3 /tmp/rl-sample.py /tmp/rl-sample-$run.txt" >/dev/null
-    t0=$(( $(date +%s) + 25 ))  # a common start a little ahead of the slowest spawn connect
+    # One instant for every initiator: past the slowest spawn connect plus agent setup. The probe
+    # sleeps after its setup and before its first write; this host's clock and the proxies' are
+    # chrony-synced to the Amazon Time Sync Service.
+    t0=$(( $(date +%s) + LEAD_S ))
+    sa=""; [[ $START_AT == 1 ]] && sa="--start-at $t0"
     for k in "${!PROXIES[@]}"; do
-        on "${PROXIES[$k]}" "sleep \$(( $t0 - \$(date +%s) )); s=\$(date +%s.%N); adit-nixl-probe-init --target $CIP:$((8481 + k)) --mib $MIB --chunk-mib 8 --concurrency $INFL --agent-name rl-init-$k-$run 2>&1 | grep -E '^(INIT|TARGET)' | tr '\n' ' '; echo \" start=\$s end=\$(date +%s.%N)\"" >"$OUT/pair-$k-$run.txt" &
+        on "${PROXIES[$k]}" "s=\$(date +%s.%N); adit-nixl-probe-init --target $CIP:$((8481 + k)) --mib $MIB --chunk-mib 8 --concurrency $INFL --agent-name rl-init-$k-$run $sa 2>&1 | grep -E '^(INIT|TARGET|# start-at)' | tr '\n' ' '; echo \" start=\$s end=\$(date +%s.%N)\"" >"$OUT/pair-$k-$run.txt" &
     done
     wait
     sleep 5
@@ -49,10 +58,14 @@ for run in $(seq 1 "$RUNS"); do
     python3 - "$OUT" "$run" "$N" "$MIB" "$INFL" <<'PY' | tee -a "$OUT/roofline.csv"
 import re, sys
 out, run, n, mib, infl = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
-st, en, g, failed = [], [], [], 0
+st, en, g, late, failed, src = [], [], [], [], 0, set()
 for k in range(n):
     t = open(f"{out}/pair-{k}-{run}.txt").read()
-    m = re.search(r"start=([\d.]+) end=([\d.]+)", t)
+    # The probe's own wall clock (first write posted, last completed) when it reports one; else the
+    # shell's, which includes agent setup.
+    m = re.search(r"start_wall=([\d.]+) end_wall=([\d.]+) late_s=([\d.]+)", t)
+    if m: src.add("probe"); late.append(float(m[3]))
+    else: m = re.search(r"(?<!_)start=([\d.]+) end=([\d.]+)", t); src.add("shell")
     if not m: failed += 1; continue
     st.append(float(m[1])); en.append(float(m[2]))
     gb = re.search(r"gbps=([\d.]+)", t); g.append(float(gb[1]) if gb else 0.0)
@@ -65,7 +78,7 @@ kv = dict(x.split("=") for x in sm[0].split()[1:]) if sm else {}
 peak = float(kv.get("peak05", 0.0))
 total = n * mib * (1 << 20)
 span = max(en) - min(st) if st else 0
-print(f"{run},{n},{mib},{infl},{total},{span:.3f},{(total * 8 / span / 1e9) if span else 0:.2f},{peak:.2f},{kv.get('peak1', 0)},{kv.get('active_s', 0)},{kv.get('bytes', 0)},{kv.get('dt_med_ms', 0)},{min(g) if g else 0:.2f},{max(g) if g else 0:.2f},{failed},{used}/{len(b)}")
+print(f"{run},{n},{mib},{infl},{total},{span:.3f},{(total * 8 / span / 1e9) if span else 0:.2f},{peak:.2f},{kv.get('peak1', 0)},{kv.get('active_s', 0)},{kv.get('bytes', 0)},{kv.get('dt_med_ms', 0)},{min(g) if g else 0:.2f},{max(g) if g else 0:.2f},{failed},{used}/{len(b)},{'+'.join(sorted(src))},{max(late) if late else ''}")
 PY
 done
 echo "done: $OUT"
