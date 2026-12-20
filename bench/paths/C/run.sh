@@ -15,7 +15,10 @@
 #                   manifest's keys; "" mounts the bucket root)
 #   NIC_GBPS        Mountpoint --maximum-throughput-gbps (default: network card 0's baseline from
 #                   DescribeInstanceTypes, else the table below; empty = Mountpoint auto-detect)
-#   LITH_FLAGS      extra `lith mount` flags (default empty: lith defaults, sized by lith itself)
+#   LITH_FLAGS      extra `lith mount` flags (default empty: lith defaults, sized by lith itself, with
+#                   --nic-gbps NIC_GBPS when known: on the block's p5e, DescribeInstanceTypes was denied
+#                   to the instance profile and lith estimated 50 Gbps for a 100 Gbps card 0, which
+#                   made its inflight-bytes budget the binding limit, scttfrdmn/lith#465)
 #   MP_FLAGS        extra `mount-s3` flags (default "--max-threads 128": Mountpoint serves 16
 #                   concurrent file operations by default, below the files in flight swept here)
 #   LITH_INDEX      lith index file (default $MNT/lith-<workload>.lithidx; built before any run,
@@ -55,7 +58,7 @@ arch_go() { case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac; }
 
 # Only ever called with INSTALL=1. Sources: lith README ("Download the static binary"), Mountpoint
 # release bucket (the same URL lith's hack/devbox.sh uses, per-arch).
-LITH_VERSION=${LITH_VERSION:-v1.18.1}
+LITH_VERSION=${LITH_VERSION:-v1.18.4}
 install_tools() {
     # Offline boxes (no internet route): hack/install.sh installs these from the staged wheelhouse
     # (tools/, by hack/stage-wheels.sh); use that copy when it is there.
@@ -150,7 +153,7 @@ mp_of() { echo "$MNT/$1${PREFIX:+/${PREFIX%/}}"; }
 
 mount_opts() { # the flags in force for <fs>, as recorded in config
     case $1 in
-        lith) echo "lith mount --daemon --region $REGION --index-file $LITH_INDEX --metrics 127.0.0.1:9101 $LITH_FLAGS" ;;
+        lith) echo "lith mount --daemon --region $REGION --index-file $LITH_INDEX --metrics 127.0.0.1:9101${NIC_GBPS:+ --nic-gbps $NIC_GBPS} $LITH_FLAGS" ;;
         mountpoint) echo "mount-s3 --read-only --region $REGION${PREFIX:+ --prefix $PREFIX}${NIC_GBPS:+ --maximum-throughput-gbps $NIC_GBPS} $MP_FLAGS" ;;
     esac
 }
@@ -172,7 +175,7 @@ do_mount() { # do_mount <fs>
     case $1 in
         # lith runs in the foreground unless --daemon; --daemon returns once the mount is ready.
         lith) lith mount "$url" "$mp" --daemon --region "$REGION" --index-file "$LITH_INDEX" \
-                  --metrics 127.0.0.1:9101 $LITH_FLAGS ;;
+                  --metrics 127.0.0.1:9101 ${NIC_GBPS:+--nic-gbps "$NIC_GBPS"} $LITH_FLAGS ;;
         # mount-s3 daemonizes by default.
         mountpoint) mount-s3 "$BUCKET" "$mp" --read-only --region "$REGION" ${PREFIX:+--prefix "$PREFIX"} \
                   ${NIC_GBPS:+--maximum-throughput-gbps "$NIC_GBPS"} $MP_FLAGS ;;
