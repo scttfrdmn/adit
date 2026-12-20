@@ -53,7 +53,10 @@ with GDS — and by how much on real workloads? Build what the gates need and no
 ## Compute
 
 - **All AWS runs go through spore.host** (`truffle` → `spawn` → `spored`), `AWS_PROFILE=aws`,
-  `--region us-east-1` always passed (spawn otherwise picks the "lowest-latency" region). No raw
+  `--region us-east-1` always passed (spawn otherwise picks the "lowest-latency" region). The one
+  exception is the shared 8×H200 capacity block (Scott, 2026-12-18, #137): a p5e.48xlarge in
+  **us-west-2c**. Everything for that block (its shakedown, staging, proxies, FSx) passes
+  `--region us-west-2` and uses the bench bucket `s3://scttfrdmn-adit-bench-usw2` (7-day expiry). No raw
   `aws ec2` launches. One committed bootstrap script per role, one spawn invocation per box.
 - **Every launch has `--ttl` and `--cost-limit`.** `--cost-limit` is a hard runtime kill, not a
   launch guard: size it as worst-case minutes / 60 × $/hr plus headroom. Size the TTL from a
