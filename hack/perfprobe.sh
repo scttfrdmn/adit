@@ -78,10 +78,12 @@ declare -A SETS=(
 )
 # Core-PMU sets: the positive control (they open wherever the core PMU does, so a set that sees the
 # 16 GiB shows the windows work), and a candidate fallback that counts DRAM traffic the cores cause:
-# fills from DRAM, and on Intel modified-line writebacks. NIC DMA into host memory is not core
+# fills from DRAM (AMD) or L3 misses (Intel), and on Intel dirty L2 evictions. NIC DMA into host memory is not core
 # traffic and is not counted by these. 64 B per count.
 case $(lscpu | sed -n 's/^Vendor ID: *//p') in
-    GenuineIntel) SETS[intel_core]="ocr.reads_to_core.dram,ocr.hwpf_l3.l3_miss,ocr.modified_write.any_response" ;;
+    # Offcore-response (ocr.*) events need MSRs a KVM guest does not get (ENXIO on c7i.48xlarge,
+    # 2026-12-20); the architectural LLC-miss event and L2 dirty evictions open.
+    GenuineIntel) SETS[intel_core]="longest_lat_cache.miss,l2_lines_out.non_silent" ;;
     AuthenticAMD) SETS[amd_core]="ls_any_fills_from_sys.mem_io_local,ls_any_fills_from_sys.mem_io_remote,l2_pf_miss_l2_l3" ;;
 esac
 listed=$(grep -E 'dram_channel_data_controller|cas_count|umc_cas' "$O/mem-events.txt" | head -16 | paste -sd, -)
