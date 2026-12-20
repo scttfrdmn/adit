@@ -496,7 +496,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1009,9 +1009,9 @@ dependencies = [
 
 [[package]]
 name = "mountpoint-s3-crt"
-version = "0.16.2"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46a29f3a5076a26c1e64c26a390eedade85e1ad27909328b2fdb67ec610f83fd"
+checksum = "794c31d1afea41e4de01f7ec28bbc15c7545615995a20a0af3e64277bd9c1f23"
 dependencies = [
  "futures",
  "libc",
@@ -1023,9 +1023,9 @@ dependencies = [
 
 [[package]]
 name = "mountpoint-s3-crt-sys"
-version = "0.17.1"
+version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "508542d0dab7f1da8aab8a9d4f60f5546b59fe01763f0e9dd48d12f51cf67824"
+checksum = "141d5eca5b7e5f869540becc5ea422b4db9a72cf4796143e009185e04cf919d6"
 dependencies = [
  "bindgen 0.72.1",
  "cc",
@@ -1432,7 +1432,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
