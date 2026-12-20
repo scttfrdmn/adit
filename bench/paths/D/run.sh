@@ -353,6 +353,17 @@ cl_setup() {
     #    7.0.0-1012 onward (2.15.6-1fsx36).
     local codename
     codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+    if [[ -n ${FSX_TOOLS_S3-} ]]; then
+        # Offline (private-only boxes): the lustre-client-modules-<kernel> and lustre-client-utils debs
+        # and the EFA setup archive, staged from the FSx repo and the guide into FSX_TOOLS_S3.
+        local td=/tmp/adit-d-tools
+        rm -rf "$td" && mkdir -p "$td" && aws s3 cp --recursive --only-show-errors "$FSX_TOOLS_S3" "$td" --region "$REGION" ||
+            { log "cannot fetch $FSX_TOOLS_S3"; exit 1; }
+        ls "$td"/lustre-client-modules-"$(uname -r)"_*.deb >/dev/null 2>&1 || { log "no staged lustre-client-modules for $(uname -r) in $FSX_TOOLS_S3"; exit 1; }
+        sudo dpkg -i "$td"/lustre-client-modules-"$(uname -r)"_*.deb "$td"/lustre-client-utils_*.deb ||
+            { log "lustre client dpkg failed (dependencies?)"; exit 1; }
+        EFA_SETUP_URL=${EFA_SETUP_URL:-file://$td/efa.zip}
+    else
     wget -qO - https://fsx-lustre-client-repo-public-keys.s3.amazonaws.com/fsx-ubuntu-public-key.asc |
         gpg --dearmor | sudo tee /usr/share/keyrings/fsx-ubuntu-public-key.gpg >/dev/null
     echo "deb [signed-by=/usr/share/keyrings/fsx-ubuntu-public-key.gpg] https://fsx-lustre-client-repo.s3.amazonaws.com/ubuntu $codename main" |
@@ -360,13 +371,15 @@ cl_setup() {
     sudo apt-get update -q >/dev/null
     sudo apt-get install -y -q "lustre-client-modules-$(uname -r)" lustre-client-utils ||
         { log "no lustre-client-modules for kernel $(uname -r): path D cannot run on this AMI"; exit 1; }
+    fi
     # 2. EFA + GDS client configuration. AWS publishes a setup script for EFA-enabled FSx clients;
     #    `--optimized-for-gds` is the GDS variant (verified 2026-12-16 against the guide; entry point
     #    configure-efa-fsx-lustre-client/setup.sh).
     EFA_SETUP_URL=${EFA_SETUP_URL:-https://docs.aws.amazon.com/fsx/latest/LustreGuide/samples/configure-efa-fsx-lustre-client.zip}
     local d=/tmp/adit-d-efa
     rm -rf "$d"; mkdir -p "$d"
-    curl -fsSL -o "$d/efa.zip" "$EFA_SETUP_URL" || { log "cannot fetch $EFA_SETUP_URL"; exit 1; }
+    if [[ $EFA_SETUP_URL == file://* ]]; then cp "${EFA_SETUP_URL#file://}" "$d/efa.zip"; else curl -fsSL -o "$d/efa.zip" "$EFA_SETUP_URL"; fi ||
+        { log "cannot fetch $EFA_SETUP_URL"; exit 1; }
     local sum
     sum=$(sha256sum "$d/efa.zip" | cut -d' ' -f1)
     log "EFA client setup archive sha256=$sum"
