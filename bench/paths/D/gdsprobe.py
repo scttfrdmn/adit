@@ -24,6 +24,7 @@ def probe(fn):
 def main():
     mnt = sys.argv[1] if len(sys.argv) > 1 else "/fsx"
     import kvikio
+    import kvikio.cufile_driver  # noqa: F401  (KvikIO 26.12: a submodule that must be imported)
     import kvikio.defaults as d
 
     out = {"kvikio": getattr(kvikio, "__version__", "unknown"),
