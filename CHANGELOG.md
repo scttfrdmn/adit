@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Path D client setup works offline:** with `FSX_TOOLS_S3`, `D/run.sh setup` installs the Lustre client debs for the running kernel and AWS's EFA setup archive from the bench bucket, instead of the FSx apt repository and the guide, which private-only boxes can't reach (#137).
 - **`hack/g2.sh idle98` takes `IDLE98_REPS=N`:** serve0, then N served-then-idle arms in a row, each after an idle of `IDLE98_LONG_S`. That gives the block's #98 test 10 trials per condition, where the fixed pattern gave 3 (#137).
 - **idle98 takes EFA queue-pair numbers from libfabric's INFO log (#98).** `rdma res show qp` lists no EFA QPs, so the earlier capture was empty. adit-get and the proxies now run with `FI_LOG_LEVEL=info FI_LOG_PROV=efa`, and the step writes every `QP enabled! qp_n … qkey …` line per arm to `idle98<tag>-client-qp.txt` and `idle98<tag>-proxy-qp.txt`. On the validation g7e, consecutive client processes got QPNs 16384, 32768, 49152 and 0, so a QPN recurs every fourth process per device.
 - **Fixes from the first validation session (#137).**
