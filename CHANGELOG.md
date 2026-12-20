@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`hack/roofline.sh` keeps all of the client's samples (#155).** SSM RunCommand returns at most about 24,000 characters, which cut the block's sample files at 666 of about 1,525 lines, before the writes began, so `peak_gbps_0.5s` came out 0. The client now summarises its own samples, and `RAW_S3` keeps the raw file. The sampler reads each EFA counter with one `pread` instead of forking a `cat`, which holds the period at 50 ms instead of about 133 ms. The CSV gains `peak_gbps_1s`, `active_s`, `client_bytes` and `sample_ms`.
 - **Path D's GDS preflight recognises GDS 1.17** (#137). gdscheck now lists Lustre as `DDN EXAScaler : nvfs`, not `Supported`. `gdsprobe.py` imports `kvikio.cufile_driver` explicitly, which KvikIO 26.12 requires. Both had made the preflight refuse to measure on the p5e although GDS was active.
 - **Path D client setup works offline:** with `FSX_TOOLS_S3`, `D/run.sh setup` installs the Lustre client debs for the running kernel and AWS's EFA setup archive from the bench bucket, instead of the FSx apt repository and the guide, which private-only boxes can't reach (#137).
 - **CLAUDE.md:** the shared 8×H200 capacity block runs in us-west-2c (p5e.48xlarge) with the bucket `scttfrdmn-adit-bench-usw2`. It is the one exception to `--region us-east-1` (#137).
