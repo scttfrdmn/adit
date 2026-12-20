@@ -477,7 +477,9 @@ cl_gdscheck() {
     } >"$GDS_TXT"
     # Verdict. Every condition must hold; any missing one is recorded by name.
     local why=()
-    grep -qiE 'lustre[^:]*:[[:space:]]*supported' "$GDS_TXT" || why+=("gdscheck:lustre-not-supported")
+    # GDS 1.17 lists Lustre as "DDN EXAScaler : nvfs" (supported through nvidia-fs); older releases print
+    # "FSx Lustre : Supported".
+    grep -qiE '(lustre|exascaler)[^:]*:[[:space:]]*(supported|nvfs)' "$GDS_TXT" || why+=("gdscheck:lustre-not-supported")
     grep -qE '^nvidia_fs' "$GDS_TXT" || why+=("nvidia_fs-not-loaded")
     grep -q '"compat_mode": "OFF"' "$GDS_TXT" || why+=("kvikio-compat-not-off")
     grep -q '"gds_available": true' "$GDS_TXT" || why+=("kvikio-gds-unavailable")
