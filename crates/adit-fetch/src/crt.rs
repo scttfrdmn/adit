@@ -178,9 +178,13 @@ impl RangeSource for CrtSource {
             }
             let (msg, uri) = request_for(&self.allocator, url, &range).map_err(|e| e.after(0))?;
             let meta_type = self.meta_type;
-            // `Default` reports body offsets from the start of the response; `GetObject` reports
-            // them in object coordinates (verified against the mock in tests/crt_mock.rs).
-            let base = if meta_type == MetaType::GetObject { range.start } else { 0 };
+            // Both meta types report body offsets in object coordinates: `GetObject` always has, and
+            // since mountpoint-s3-crt 0.17.0 (aws-c-s3 in crt-sys 0.18) `Default` takes its origin
+            // from the response's Content-Range too; it used to count from the start of the
+            // response. Verified against the mock in tests/crt_mock.rs, whose ranged answers carry
+            // Content-Range as S3's do. A response that ignored the Range header (200, offsets from
+            // 0) lands below `range.start` and is reported OutOfRange, never copied.
+            let base = range.start;
             let start = Instant::now();
             let landed = Arc::new(AtomicU64::new(0));
             let first_byte = Arc::new(Mutex::new(None::<Duration>));
@@ -216,7 +220,7 @@ impl RangeSource for CrtSource {
                     let (landed, first_byte, out_of_range) = (landed.clone(), first_byte.clone(), out_of_range.clone());
                     opts.on_body(move |offset, buf| {
                         let d = d;
-                        // A Default meta request reports offsets within the response body.
+                        // Offsets are object coordinates (see `base`).
                         let Some(off) = offset.checked_sub(base).map(|o| o as usize) else {
                             out_of_range.lock().unwrap().get_or_insert(offset);
                             return;
