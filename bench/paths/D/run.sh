@@ -334,6 +334,9 @@ client_prologue() {
     [[ -f $STATE ]] && source "$STATE"
     MNT=${MNT:-/fsx}
     PY=${PY:-/opt/adit-venv/bin/python}
+    # All GPUs by default, as in bench/paths/lib/common.sh (the block's D rows read into GPU 0 only).
+    DEVICES=${DEVICES:-$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | paste -sd, -)}
+    DEVICES=${DEVICES:-0}
     GDS_TXT=${GDS_TXT:-bench/runs/D-$WORKLOAD-gds.txt}
     CUFILE_JSON=${CUFILE_JSON:-bench/runs/D-cufile.json}
     CUFILE_LOGDIR=${CUFILE_LOGDIR:-bench/runs/D-cufile-log}
@@ -523,20 +526,43 @@ out_header() {
     } >>"$OUT"
 }
 
+transport_snap() { # k=v;... of every counter that can show which network carried the Lustre bytes
+    # EFA device counters (summed over devices; a counter a device lacks counts 0): Lustre over EFA is
+    # kernel traffic, which rdma_write_recv_bytes alone does not cover (the block's D rows read 0 there
+    # with lnet=efa, #163). ENA: the default-route interface. LNet: per-network message counts.
+    local c v sum dev
+    for c in rx_bytes recv_bytes rdma_read_bytes rdma_write_recv_bytes; do
+        sum=0
+        for v in /sys/class/infiniband/*/ports/1/hw_counters/$c; do [[ -r $v ]] && sum=$((sum + $(cat "$v"))); done
+        printf 'efa_%s=%s;' "$c" "$sum"
+    done
+    local ip
+    ip=$(getent ahostsv4 "${FSX_DNS:-}" 2>/dev/null | awk 'NR == 1 {print $1}')
+    dev=$(ip -o route get "${ip:-1.1.1.1}" 2>/dev/null | grep -o 'dev [^ ]*' | cut -d' ' -f2)
+    printf 'ena_rx_bytes=%s;' "$(cat "/sys/class/net/$dev/statistics/rx_bytes" 2>/dev/null || echo 0)"
+    for c in efa tcp; do
+        printf 'lnet_%s_recv=%s;' "$c" "$(sudo lnetctl net show --net "$c" -v 2>/dev/null | awk '/recv_count:/{s+=$2} END{print s+0}')"
+    done
+}
+
 one_pass() { # one_pass <cold 1|0> <label> <threads> <task_mib> <concurrency>
     local cold=$1 label=$2 th=$3 ts=$4 cc=$5 before after rc fstate
     drop_client
     fstate=$([[ $cold == 1 ]] && echo unhydrated || echo hydrated)
     before=$(nvfs_read_mib)
+    local tb ta
+    tb=$(transport_snap)
     "$PY" bench/paths/lib/gpuload.py --mode cufile --compat off --dir "$MNT" --manifest "$MANIFEST" \
-        --threads "$th" --task-size-mib "$ts" --concurrency "$cc" --region "$REGION" \
+        --threads "$th" --task-size-mib "$ts" --concurrency "$cc" --devices "$DEVICES" --region "$REGION" \
         "${META[@]}" --meta "cold=$cold" --out "$OUT" | tail -1 | sed "s/^/$label /"
     rc=${PIPESTATUS[0]}
     after=$(nvfs_read_mib)
+    ta=$(transport_snap)
     # GDS evidence per pass: nvidia-fs read MiB delta against the bytes read. compat OFF makes KvikIO
     # raise rather than fall back; the delta catches libcufile's own fallback.
     "$PY" "$HERE/annotate.py" --out "$OUT" --rc "$rc" --gds "$GDS" --gds-why "$GDS_WHY" \
         --nvfs-before "$before" --nvfs-after "$after" \
+        --transport-before "$tb" --transport-after "$ta" \
         --config "fsx_state=$fstate;cold_reset=$COLD_RESET;fs_gib=${FS_GIB-?};throughput=${THROUGHPUT-?};efa=${FSX_EFA-?};lnet=$(awk -F= '/^lnet=/{print $2}' bench/runs/D-lnet.txt 2>/dev/null);chunk_mib=${CHUNK_MIB-?};dra=${DRA_ID-?};dra_gen=${DRA_GEN-?};meta_import_s=${META_IMPORT_S-?};client_cache=dropped"
 }
 
@@ -545,6 +571,12 @@ client_gate() {
     COLD_RESET=${COLD_RESET:-fresh}
     REQUIRE_GDS=${REQUIRE_GDS:-1}
     mountpoint -q "$MNT" || { log "$MNT is not mounted (run.sh mount)"; exit 1; }
+    # The operator's state file carries the FS configuration every row must record (law 3). The block ran
+    # without it on the box and its rows said fs_gib=?;throughput=?;efa=?;dra=? (#163).
+    if [[ -z ${FS_ID-} || -z ${DRA_ID-} ]]; then
+        log "operator state not loaded from $STATE: copy the operator's state file to the box (STATE=...)"
+        [[ ${ALLOW_NO_STATE-} == 1 ]] || { log "refusing to measure (ALLOW_NO_STATE=1 overrides; rows then say '?')"; exit 1; }
+    fi
     cl_gdscheck
     if [[ $GDS != active ]]; then
         log "GDS is NOT active ($GDS_WHY)"

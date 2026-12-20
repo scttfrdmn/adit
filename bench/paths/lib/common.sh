@@ -16,6 +16,10 @@ if [[ -z ${CLIENT_INSTANCE-} ]]; then
     tok=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
     CLIENT_INSTANCE=$(curl -s -H "X-aws-ec2-metadata-token: $tok" http://169.254.169.254/latest/meta-data/instance-type)
 fi
+# GPUs every GPU path reads into (gpuload round-robins objects over them). Default: all of them, so
+# paths compare at equal client (the block's C, D and R4 B and F rows read into GPU 0 only, #163).
+DEVICES=${DEVICES:-$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | paste -sd, -)}
+DEVICES=${DEVICES:-0}
 COMMIT=${COMMIT:-$(awk -F= '/^adit=/{print $2}' /var/lib/adit/versions 2>/dev/null)}
 # The DLAMI carries several CUDA toolkits, and ld.so resolves libcufile.so.0 from an older one
 # (12.8) ahead of the active toolkit's (13.2). NIXL's OBJ plugin (path F) then fails to load, since
