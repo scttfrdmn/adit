@@ -277,7 +277,7 @@ for arm in "${ARMS[@]}"; do
             fi
             $PY bench/paths/lib/gpuload.py --mode cufile --compat on --dir "$MNT/$fs" --manifest "$MANIFEST" \
                 --threads "$th" --task-size-mib "$ts" --concurrency "$cc" --devices "$DEVICES" --region "$REGION" \
-                "${META[@]}" --out "$tmp" | tail -1 | sed "s/^/$fs r$r /"
+                "${META[@]}" "${CONSUME_ARGS[@]}" --out "$tmp" | tail -1 | sed "s/^/$fs r$r /"
             st=${PIPESTATUS[0]}
             if [[ -n $prof_pid ]]; then
                 wait "$prof_pid" || log "lith profile capture exited $? ($tag)"

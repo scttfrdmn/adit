@@ -40,5 +40,10 @@ cold() {
     (( st == 0 )) || log "WARNING: $r" >&2
     return 0
 }
+# R4's GPU consumer (#24, #163): CONSUME=kmer hands every object whose oracle passed to kmer.py's
+# spectrum on its GPU, outside the measured window, once per key per OUT. Spectra go to
+# ${OUT%.csv}.consume.jsonl for bench/workloads/R4/compare.py; BAI_DIR holds <basename>.bai files.
+CONSUME_ARGS=()
+[[ -n ${CONSUME-} ]] && CONSUME_ARGS=(--consume "$CONSUME" --consume-out "${OUT%.csv}.consume.jsonl" ${BAI_DIR:+--bai-dir "$BAI_DIR"})
 META=(--meta "path=$P" --meta "workload=$WORKLOAD" --meta "cold=$COLD" --meta "client_instance=$CLIENT_INSTANCE" --meta "commit=$COMMIT")
 log "runs=$RUNS cold=$COLD region=$REGION bucket=$BUCKET out=$OUT commit=$COMMIT"
