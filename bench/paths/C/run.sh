@@ -4,7 +4,8 @@
 # Path C: FUSE mount + cuFile compatibility mode. The workload's bucket is mounted read-only in its
 # native key layout by lith and by Mountpoint for Amazon S3; gpuload.py reads every manifest object
 # through KvikIO CuFile with KVIKIO_COMPAT_MODE=ON (POSIX pread into a host bounce buffer, then a
-# copy to the GPU) and checks it on the GPU against the manifest. Scaffold: not yet run.
+# copy to the GPU) and checks it on the GPU against the manifest. First run: the 8xH200 block (#137,
+# #151), where whole-file tasks ran 112-135x faster than 16 MiB tasks on Mountpoint.
 #
 # Path knobs (tune before measuring, law 3; see C/README.md for where each best value comes from):
 #   MOUNTS          file systems to run (default "lith mountpoint")
@@ -12,15 +13,21 @@
 #                   object key K is the file $MNT/<fs>/K, which is what gpuload --dir expects
 #   PREFIX          key prefix to root the mount at (default: the longest common directory of the
 #                   manifest's keys; "" mounts the bucket root)
-#   NIC_GBPS        Mountpoint --maximum-throughput-gbps (default: the instance type's baseline
-#                   network bandwidth from DescribeInstanceTypes; unset/empty = Mountpoint auto)
-#   LITH_FLAGS      extra `lith mount` flags (default empty: lith defaults, sized by lith itself)
-#   MP_FLAGS        extra `mount-s3` flags (default empty)
+#   NIC_GBPS        Mountpoint --maximum-throughput-gbps (default: network card 0's baseline from
+#                   DescribeInstanceTypes, else the table below; empty = Mountpoint auto-detect)
+#   LITH_FLAGS      extra `lith mount` flags (default empty: lith defaults, sized by lith itself, with
+#                   --nic-gbps NIC_GBPS when known: on the block's p5e, DescribeInstanceTypes was denied
+#                   to the instance profile and lith estimated 50 Gbps for a 100 Gbps card 0, which
+#                   made its inflight-bytes budget the binding limit, scttfrdmn/lith#465)
+#   MP_FLAGS        extra `mount-s3` flags (default "--max-threads 128": Mountpoint serves 16
+#                   concurrent file operations by default, below the files in flight swept here)
 #   LITH_INDEX      lith index file (default $MNT/lith-<workload>.lithidx; built before any run,
 #                   outside the measured window, build time recorded in the header)
-#   KVIKIO_THREADS  KvikIO thread pools to sweep (default "16 64 128")
-#   TASK_MIB        KvikIO task sizes to sweep (default "4 16")
-#   CONCURRENCY     objects in flight, swept (default "8")
+#   KVIKIO_THREADS  KvikIO thread pools to sweep (default "32 64 128")
+#   TASK_MIB        KvikIO task sizes to sweep (default "whole": the largest object in the
+#                   manifest, so each file is read in order by one thread; smaller tasks read one
+#                   file at scattered offsets, which defeats the mounts' sequential prefetch, #151)
+#   CONCURRENCY     objects in flight, swept (default "32 64")
 #   REMOUNT         1 = unmount and remount before every run (default: 1 when COLD=1). drop_caches
 #                   clears the kernel page cache but not a FUSE daemon's own memory: lith's
 #                   in-process block cache survives it, so a cold run needs a fresh daemon.
@@ -34,11 +41,11 @@ source "$(dirname "$0")/../lib/common.sh"
 MANIFEST=${MANIFEST:?manifest JSONL}
 MOUNTS=${MOUNTS:-lith mountpoint}
 MNT=${MNT:-/mnt/adit-C}
-KVIKIO_THREADS=${KVIKIO_THREADS:-16 64 128}
-TASK_MIB=${TASK_MIB:-4 16}
-CONCURRENCY=${CONCURRENCY:-8}
+KVIKIO_THREADS=${KVIKIO_THREADS:-32 64 128}
+TASK_MIB=${TASK_MIB:-whole}
+CONCURRENCY=${CONCURRENCY:-32 64}
 LITH_FLAGS=${LITH_FLAGS-}
-MP_FLAGS=${MP_FLAGS-}
+MP_FLAGS=${MP_FLAGS---max-threads 128}
 LITH_INDEX=${LITH_INDEX:-$MNT/lith-$WORKLOAD.lithidx}
 REMOUNT=${REMOUNT:-$COLD}
 INSTALL=${INSTALL:-0}
@@ -51,7 +58,7 @@ arch_go() { case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac; }
 
 # Only ever called with INSTALL=1. Sources: lith README ("Download the static binary"), Mountpoint
 # release bucket (the same URL lith's hack/devbox.sh uses, per-arch).
-LITH_VERSION=${LITH_VERSION:-v1.18.1}
+LITH_VERSION=${LITH_VERSION:-v1.18.4}
 install_tools() {
     # Offline boxes (no internet route): hack/install.sh installs these from the staged wheelhouse
     # (tools/, by hack/stage-wheels.sh); use that copy when it is there.
@@ -106,11 +113,22 @@ bad=$(jq -r --arg p "$PREFIX" 'select(.key|startswith($p)|not)|.key' "$MANIFEST"
 sudo mkdir -p "$MNT" && sudo chown "$(id -u):$(id -g)" "$MNT" || { log "cannot create $MNT"; exit 1; }
 
 if [[ -z ${NIC_GBPS+x} ]]; then
-    # UNVERIFIED field: NetworkInfo.NetworkCards[0].BaselineBandwidthInGbps. Card 0 carries the
-    # primary ENA interface, the one S3 traffic leaves through on a multi-card (EFA) instance.
+    # NetworkInfo.NetworkCards[0].BaselineBandwidthInGbps: card 0 carries the primary ENA, the one
+    # S3 traffic leaves through on a multi-card (EFA) instance. On the block's p5e the call failed
+    # (no output, and Mountpoint fell back to its own detection), so fall back to a table read from
+    # DescribeInstanceTypes on 2026-12-20, and log why the call failed.
     NIC_GBPS=$(aws ec2 describe-instance-types --region "$REGION" --instance-types "$CLIENT_INSTANCE" \
-        --query 'InstanceTypes[0].NetworkInfo.NetworkCards[0].BaselineBandwidthInGbps' --output text 2>/dev/null)
-    [[ $NIC_GBPS =~ ^[0-9.]+$ ]] || { log "NIC baseline unavailable; Mountpoint will auto-detect"; NIC_GBPS=; }
+        --query 'InstanceTypes[0].NetworkInfo.NetworkCards[0].BaselineBandwidthInGbps' --output text 2>/tmp/C-nic.err)
+    if ! [[ $NIC_GBPS =~ ^[0-9.]+$ ]]; then
+        case $CLIENT_INSTANCE in
+            p5.48xlarge | p5e.48xlarge | g6e.12xlarge) NIC_GBPS=100 ;;
+            p5en.48xlarge | p6-b200.48xlarge) NIC_GBPS=200 ;;
+            p6-b300.48xlarge) NIC_GBPS=350 ;;
+            g7e.12xlarge) NIC_GBPS=400 ;;
+            *) NIC_GBPS= ;;
+        esac
+        log "DescribeInstanceTypes failed ($(head -c 200 /tmp/C-nic.err | tr '\n' ' ')); card-0 baseline from the table: ${NIC_GBPS:-unknown, Mountpoint auto-detects}"
+    fi
 fi
 NIC_GBPS=${NIC_GBPS%%.*} # --maximum-throughput-gbps takes an integer (UNVERIFIED)
 
@@ -135,7 +153,7 @@ mp_of() { echo "$MNT/$1${PREFIX:+/${PREFIX%/}}"; }
 
 mount_opts() { # the flags in force for <fs>, as recorded in config
     case $1 in
-        lith) echo "lith mount --daemon --region $REGION --index-file $LITH_INDEX --metrics 127.0.0.1:9101 $LITH_FLAGS" ;;
+        lith) echo "lith mount --daemon --region $REGION --index-file $LITH_INDEX --metrics 127.0.0.1:9101${NIC_GBPS:+ --nic-gbps $NIC_GBPS} $LITH_FLAGS" ;;
         mountpoint) echo "mount-s3 --read-only --region $REGION${PREFIX:+ --prefix $PREFIX}${NIC_GBPS:+ --maximum-throughput-gbps $NIC_GBPS} $MP_FLAGS" ;;
     esac
 }
@@ -157,7 +175,7 @@ do_mount() { # do_mount <fs>
     case $1 in
         # lith runs in the foreground unless --daemon; --daemon returns once the mount is ready.
         lith) lith mount "$url" "$mp" --daemon --region "$REGION" --index-file "$LITH_INDEX" \
-                  --metrics 127.0.0.1:9101 $LITH_FLAGS ;;
+                  --metrics 127.0.0.1:9101 ${NIC_GBPS:+--nic-gbps "$NIC_GBPS"} $LITH_FLAGS ;;
         # mount-s3 daemonizes by default.
         mountpoint) mount-s3 "$BUCKET" "$mp" --read-only --region "$REGION" ${PREFIX:+--prefix "$PREFIX"} \
                   ${NIC_GBPS:+--maximum-throughput-gbps "$NIC_GBPS"} $MP_FLAGS ;;
@@ -207,6 +225,12 @@ with open(out, "a", newline="") as f:
 }
 
 # --- runs ------------------------------------------------------------------------------------------
+
+# TASK_MIB=whole: one task per object, sized to the largest object in the manifest (MiB, rounded up).
+whole_mib=$(jq -s 'map(.size) | max | (. + 1048575) / 1048576 | floor' "$MANIFEST")
+[[ $whole_mib =~ ^[0-9]+$ && $whole_mib -gt 0 ]] || { log "cannot size TASK_MIB=whole from $MANIFEST"; exit 1; }
+TASK_MIB=${TASK_MIB//whole/$whole_mib}
+log "sweep: threads='$KVIKIO_THREADS' task_mib='$TASK_MIB' concurrency='$CONCURRENCY' mp_flags='$MP_FLAGS'"
 
 rc=0
 for fs in $MOUNTS; do
