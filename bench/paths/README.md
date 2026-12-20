@@ -38,6 +38,12 @@ The shared prologue is `lib/common.sh`. `make bench P=<P> WORKLOAD=<W>` and `adi
 Every row carries:
 - the counters (`host_cpu_s`, `proc_cpu_s`, `efa_rx_bytes`, `host_mem_*` or `unavailable`) from the
   same window code (`adit-client::counters`, or `adit.Window` from `adit-py` in Python);
+- the law-1 field in `notes` (#163): `cpu_dram_fill_bytes` (core-PMU DRAM fills the CPUs caused,
+  `--fill-events auto`), `null_fill_bps` from a null window before the runs, `cpu_dram_fill_net`,
+  `page_cache_delta`, `vm_pinned_kb` and `mrs=<count>/<bytes>` (the process's RDMA registrations).
+  Fills miss device DMA into host memory and writebacks; they are never reported as `host_mem_*`.
+  The prologue sets `kernel.perf_event_paranoid=-1` and logs it, and snapshots the host's RDMA
+  registrations every `MR_SNAP_S` seconds (default 10, `0` off) to `<OUT>.mr.jsonl`;
 - the oracle verdict, from the GPU per-part SHA-256 composite compared with the manifest, on every
   path whose bytes reach the GPU;
 - `config` (every knob in force) and `commit`.

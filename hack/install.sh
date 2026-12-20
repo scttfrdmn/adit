@@ -308,6 +308,10 @@ if [[ $ROLE == client ]] && done_ pathtools; then
         fi
     fi
 fi
+# Law 1 (#163): the counters' core-PMU fill events need system-wide perf, and the client AMI ships
+# perf_event_paranoid=4. Set -1 now and, through /etc/sysctl.d, for later boots and baked AMIs.
+sysctl -qw kernel.perf_event_paranoid=-1 || log "WARNING: perf_event_paranoid not set: fills will be n/a"
+echo 'kernel.perf_event_paranoid = -1' >/etc/sysctl.d/90-adit-perf.conf
 for b in adit-proxy adit-nixl-probe-init adit-get adit-load adit-nixl-probe-target adit-fetch-bench; do
     [[ -x $SRC/adit/target/release/$b ]] && ln -sf "$SRC/adit/target/release/$b" /usr/local/bin/$b
 done
@@ -328,6 +332,8 @@ done
     echo "adit_src=${ADIT_SRC_S3:-git}"
     [[ $ROLE == client ]] && echo "pathtools=$(done_ pathtools && echo present || echo absent)"
     echo "memlock_new_sessions=$(sudo -u "$ADIT_USER" -i bash -c 'ulimit -l')"
+    echo "perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid)"
+    echo "perf=$(perf --version 2>/dev/null | awk '{print $3}')"
 } >"$STATE/versions"
 cat "$STATE/versions"
 log "install complete"
