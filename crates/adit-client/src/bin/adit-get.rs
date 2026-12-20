@@ -276,6 +276,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (mut mem_rd, mut mem_wr, mut mem_ok) = (0u64, 0u64, true);
         let mut placed: Option<u64> = Some(0);
         let (mut bad, mut partial, mut notes) = (0usize, 0usize, Vec::<String>::new());
+        let (mut partial_hashed, mut partial_match) = (0usize, 0usize);
         let mut perf_note = String::new();
         let mut rails: BTreeMap<String, u64> = BTreeMap::new();
         // Completion lever (#86): per request, proxy answers to full notification coverage; per
@@ -352,15 +353,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            // Verify: one launch per GPU over all its delivered segments, then each object's digests
-            // in segment order.
+            // Verify: one launch per GPU over all its segments, then each object's digests in segment
+            // order. Objects whose get failed are hashed too (#98): the buffer was zeroed before the
+            // wave, so a match says every byte had landed by the time the get returned even though
+            // completion accounting called it partial; a mismatch names the parts that had not. The
+            // verdict stays `partial` either way.
             let mut digests: Vec<Vec<Vec<adit_client::oracle::Digest32>>> =
                 wave.iter().map(|(_, segs)| vec![vec![]; segs.len()]).collect();
             for (g, gpu) in gpus.iter().enumerate() {
                 let mine: Vec<(usize, usize, &Seg)> = wave
                     .iter()
                     .enumerate()
-                    .filter(|(w, _)| failed[*w].is_none())
                     .flat_map(|(w, (_, segs))| segs.iter().enumerate().map(move |(k, sg)| (w, k, sg)))
                     .filter(|(_, _, sg)| sg.gpu == g)
                     .collect();
@@ -375,18 +378,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             for (w, (i, _)) in wave.iter().enumerate() {
-                if failed[w].is_some() {
-                    continue;
-                }
                 let parts: Vec<_> = digests[w].concat();
                 let v = plan[*i].m.check(&parts);
-                if !v.matches {
+                if failed[w].is_some() {
+                    partial_hashed += 1;
+                    partial_match += v.matches as usize;
+                    notes.push(format!(
+                        "PARTIAL-HASH {} {}",
+                        plan[*i].m.key,
+                        if v.matches { "match".to_string() } else { format!("mismatch parts {:?}", v.bad_parts) }
+                    ));
+                } else if !v.matches {
                     bad += 1;
                     notes.push(format!("MISMATCH {} parts {:?}", plan[*i].m.key, v.bad_parts));
                 }
             }
         }
         any_bad |= bad > 0 || partial > 0;
+        if partial_hashed > 0 {
+            notes.push(format!("partial_hash_match={partial_match}/{partial_hashed}"));
+        }
         let placement = adit_client::counters::placement(placed, bytes);
         notes
             .push(format!("placement={placement} nic_placed_bytes={}", placed.map_or("n/a".into(), |p| p.to_string())));
