@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Path C runs two lith arms and profiles lith (lith#465, #151).** By default lith now mounts twice: with its own defaults, then with `--inflight-bytes 5000000000` (`LITH_ARMS`). Both mounts get `--pprof`, and run 1 of the 64-thread, 64-file cell captures a 20 s CPU profile of lith (`LITH_PROFILE`, `LITH_PROFILE_S`). The profile is saved beside the CSV, and its rows say `pprof=20s`. lith's maintainers asked for both to find where lith trails Mountpoint (31.1 against 44.7 Gb/s on the block). Per-run lith metrics files gain the arm in their names.
 - **R1 rows separate the weight load from startup (#163, #137).** `run.py --manifest` records the checkpoint size, and on E the amplification. `--log` reads back vLLM's per-rank weight-load time (`weights_load_s`), `startup_s`, and the adit loader's per-rank bytes, S3 requests and load time. In the block, E's lead over B was 17 s of weight load (26.1 s against 43.3 s), not the 35.5 s wall-clock gap: startup and compile took 81–101 s on every path.
 - **Paths compare at equal client, and D records its configuration and transport (#163).**
   - **All GPUs:** B, C, D and F read into every GPU by default (`DEVICES`, from `nvidia-smi`), as E does. The block's C and D rows, and its R4 B and F rows, read into GPU 0 only.
