@@ -19,6 +19,13 @@
 #                   --nic-gbps NIC_GBPS when known: on the block's p5e, DescribeInstanceTypes was denied
 #                   to the instance profile and lith estimated 50 Gbps for a 100 Gbps card 0, which
 #                   made its inflight-bytes budget the binding limit, scttfrdmn/lith#465)
+#   LITH_ARMS       lith arms, ';'-separated flag sets added to LITH_FLAGS, one mount each (default
+#                   ";--inflight-bytes 5000000000": lith's defaults, then a 5 GB in-flight budget, the
+#                   second arm lith asked for on lith#465 to test whether that budget binds)
+#   LITH_PPROF      lith --pprof listen address (default 127.0.0.1:6060; empty = off)
+#   LITH_PROFILE    KvikIO threads/concurrency cells whose run 1 captures a CPU profile of lith from
+#                   LITH_PPROF (default "64/64", lith#465); LITH_PROFILE_S seconds (default 20) after
+#                   LITH_PROFILE_DELAY_S (default 3). Profiled rows say so in config ("pprof=20s").
 #   MP_FLAGS        extra `mount-s3` flags (default "--max-threads 128": Mountpoint serves 16
 #                   concurrent file operations by default, below the files in flight swept here)
 #   LITH_INDEX      lith index file (default $MNT/lith-<workload>.lithidx; built before any run,
@@ -45,6 +52,10 @@ KVIKIO_THREADS=${KVIKIO_THREADS:-32 64 128}
 TASK_MIB=${TASK_MIB:-whole}
 CONCURRENCY=${CONCURRENCY:-32 64}
 LITH_FLAGS=${LITH_FLAGS-}
+LITH_ARMS=${LITH_ARMS-;--inflight-bytes 5000000000}
+LITH_PPROF=${LITH_PPROF-127.0.0.1:6060}
+LITH_PROFILE=${LITH_PROFILE-64/64} LITH_PROFILE_S=${LITH_PROFILE_S:-20} LITH_PROFILE_DELAY_S=${LITH_PROFILE_DELAY_S:-3}
+LITH_ARM= # the arm being run; set by the loop below
 MP_FLAGS=${MP_FLAGS---max-threads 128}
 LITH_INDEX=${LITH_INDEX:-$MNT/lith-$WORKLOAD.lithidx}
 REMOUNT=${REMOUNT:-$COLD}
@@ -153,7 +164,7 @@ mp_of() { echo "$MNT/$1${PREFIX:+/${PREFIX%/}}"; }
 
 mount_opts() { # the flags in force for <fs>, as recorded in config
     case $1 in
-        lith) echo "lith mount --daemon --region $REGION --index-file $LITH_INDEX --metrics 127.0.0.1:9101${NIC_GBPS:+ --nic-gbps $NIC_GBPS} $LITH_FLAGS" ;;
+        lith) echo "lith mount --daemon --region $REGION --index-file $LITH_INDEX --metrics 127.0.0.1:9101${LITH_PPROF:+ --pprof $LITH_PPROF}${NIC_GBPS:+ --nic-gbps $NIC_GBPS} $LITH_FLAGS $LITH_ARM" ;;
         mountpoint) echo "mount-s3 --read-only --region $REGION${PREFIX:+ --prefix $PREFIX}${NIC_GBPS:+ --maximum-throughput-gbps $NIC_GBPS} $MP_FLAGS" ;;
     esac
 }
@@ -175,7 +186,8 @@ do_mount() { # do_mount <fs>
     case $1 in
         # lith runs in the foreground unless --daemon; --daemon returns once the mount is ready.
         lith) lith mount "$url" "$mp" --daemon --region "$REGION" --index-file "$LITH_INDEX" \
-                  --metrics 127.0.0.1:9101 ${NIC_GBPS:+--nic-gbps "$NIC_GBPS"} $LITH_FLAGS ;;
+                  --metrics 127.0.0.1:9101 ${LITH_PPROF:+--pprof "$LITH_PPROF"} ${NIC_GBPS:+--nic-gbps "$NIC_GBPS"} \
+                  $LITH_FLAGS $LITH_ARM ;;
         # mount-s3 daemonizes by default.
         mountpoint) mount-s3 "$BUCKET" "$mp" --read-only --region "$REGION" ${PREFIX:+--prefix "$PREFIX"} \
                   ${NIC_GBPS:+--maximum-throughput-gbps "$NIC_GBPS"} $MP_FLAGS ;;
@@ -230,10 +242,22 @@ with open(out, "a", newline="") as f:
 whole_mib=$(jq -s 'map(.size) | max | (. + 1048575) / 1048576 | floor' "$MANIFEST")
 [[ $whole_mib =~ ^[0-9]+$ && $whole_mib -gt 0 ]] || { log "cannot size TASK_MIB=whole from $MANIFEST"; exit 1; }
 TASK_MIB=${TASK_MIB//whole/$whole_mib}
-log "sweep: threads='$KVIKIO_THREADS' task_mib='$TASK_MIB' concurrency='$CONCURRENCY' mp_flags='$MP_FLAGS'"
+log "sweep: threads='$KVIKIO_THREADS' task_mib='$TASK_MIB' concurrency='$CONCURRENCY' mp_flags='$MP_FLAGS' lith_arms='$LITH_ARMS' lith_profile='$LITH_PROFILE'"
+
+# One entry per mount: "<fs>|<arm index>|<arm flags>"; lith gets one per LITH_ARMS entry.
+ARMS=()
+for fs in $MOUNTS; do
+    if [[ $fs == lith ]]; then
+        IFS=';' read -ra la <<<"$LITH_ARMS"; [[ ${#la[@]} -gt 0 ]] || la=("")
+        for i in "${!la[@]}"; do ARMS+=("lith|$((i + 1))|${la[$i]}"); done
+    else
+        ARMS+=("$fs|1|")
+    fi
+done
 
 rc=0
-for fs in $MOUNTS; do
+for arm in "${ARMS[@]}"; do
+    fs=${arm%%|*}; rest=${arm#*|}; ai=${rest%%|*}; LITH_ARM=${rest#*|}
     flags=$(mount_opts "$fs")
     echo "# mount: fs=$fs mp=$(mp_of "$fs") dir=$MNT/$fs cmd=$flags" >>"$OUT"
     [[ $REMOUNT == 1 ]] || { do_mount "$fs" || { rc=1; continue; }; }
@@ -242,14 +266,27 @@ for fs in $MOUNTS; do
             if [[ $REMOUNT == 1 ]]; then do_mount "$fs" || { rc=1; break 4; }; fi
             cold
             tmp=$(mktemp "${TMPDIR:-/tmp}/adit-C.XXXXXX.csv")
+            tag=a$ai-t$th-ts$ts-c$cc-r$r prof_pid='' prof=''
+            if [[ $fs == lith && -n $LITH_PPROF && $r == 1 && " $LITH_PROFILE " == *" $th/$cc "* ]]; then
+                # /debug/pprof/profile answers a gzipped pprof proto, the same as go tool pprof -proto.
+                prof=" pprof=${LITH_PROFILE_S}s"
+                (sleep "$LITH_PROFILE_DELAY_S"; curl -s --max-time $((LITH_PROFILE_S + 30)) \
+                    "http://$LITH_PPROF/debug/pprof/profile?seconds=$LITH_PROFILE_S" \
+                    -o "${OUT%.csv}.lith-cpu-$tag.pb.gz") &
+                prof_pid=$!
+            fi
             $PY bench/paths/lib/gpuload.py --mode cufile --compat on --dir "$MNT/$fs" --manifest "$MANIFEST" \
                 --threads "$th" --task-size-mib "$ts" --concurrency "$cc" --devices "$DEVICES" --region "$REGION" \
                 "${META[@]}" --out "$tmp" | tail -1 | sed "s/^/$fs r$r /"
             st=${PIPESTATUS[0]}
-            if [[ $fs == lith ]]; then
-                curl -s http://127.0.0.1:9101/metrics >"${OUT%.csv}.lith-metrics-t$th-ts$ts-c$cc-r$r.txt"
+            if [[ -n $prof_pid ]]; then
+                wait "$prof_pid" || log "lith profile capture exited $? ($tag)"
+                [[ -s ${OUT%.csv}.lith-cpu-$tag.pb.gz ]] || log "lith profile empty ($tag)"
             fi
-            append_rows "$tmp" "$fs" "$flags" "$r" || { log "no row from gpuload (exit $st)"; rc=1; }
+            if [[ $fs == lith ]]; then
+                curl -s http://127.0.0.1:9101/metrics >"${OUT%.csv}.lith-metrics-$tag.txt"
+            fi
+            append_rows "$tmp" "$fs" "$flags$prof" "$r" || { log "no row from gpuload (exit $st)"; rc=1; }
             rm -f "$tmp"
             if [[ $st != 0 ]]; then
                 # gpuload exits 1 on an oracle mismatch or short read: law 2 stops the gate.
