@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **CLAUDE.md:** the shared 8×H200 capacity block runs in us-west-2c (p5e.48xlarge) with the bucket `scttfrdmn-adit-bench-usw2`. It is the one exception to `--region us-east-1` (#137).
+- **`hack/g2.sh idle98` takes `IDLE98_REPS=N`:** serve0, then N served-then-idle arms in a row, each after an idle of `IDLE98_LONG_S`. That gives the block's #98 test 10 trials per condition, where the fixed pattern gave 3 (#137).
 - **idle98 takes EFA queue-pair numbers from libfabric's INFO log (#98).** `rdma res show qp` lists no EFA QPs, so the earlier capture was empty. adit-get and the proxies now run with `FI_LOG_LEVEL=info FI_LOG_PROV=efa`, and the step writes every `QP enabled! qp_n … qkey …` line per arm to `idle98<tag>-client-qp.txt` and `idle98<tag>-proxy-qp.txt`. On the validation g7e, consecutive client processes got QPNs 16384, 32768, 49152 and 0, so a QPN recurs every fourth process per device.
 - **Fixes from the first validation session (#137).**
   - **Path F:** it now loads NIXL's OBJ plugin from the `nixl-cu13` wheel's own plugin directory. The wheel defaults to `/opt/nvidia/nvda_nixl`, where adit's source-built NIXL lives without the OBJ plugin.
@@ -48,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`hack/roofline.sh`: the client's EFA write-only ingest ceiling (#155).** Every proxy writes host DRAM into its own GPU at once with the NIXL-only probes (no S3), all starting at the same instant. The rate is the client's summed `rdma_write_recv_bytes`, sampled about every 50 ms, peak over 0.5 s; per-device deltas show the rails used.
 - **`adit.Client.get_many(reqs, concurrency=32)`** fetches many `(path, url, start, end, dest_offset)` ranges concurrently into the client's buffer, in order, and raises on the first failure. The R1 vLLM loader uses it to fetch a rank's tensors (#137).
 - **R1's vLLM loader and run driver (#137).** `bench/workloads/R1/adit_vllm` is a vLLM general plugin that adds `--load-format adit`: each tensor-parallel rank fetches its checkpoint tensors from S3 into its GPU through `adit.Client.get_many`, in waves through a registered staging buffer (`slice=whole` or `rows`). `bench/workloads/R1/run.py` times `LLM(...)` to the first token with host-wide counters, checks every rank's weight checksums against a reference load, and has a separate batch-invariant logprob check. It targets vLLM 0.35.0. Not yet run; it needs PR #145.
 - **R4's GPU consumer (`bench/workloads/R4/kmer.py`) and CPU reference (`kmer_ref.py`) (#137).** It computes a hashed canonical 21-mer spectrum of a BAM already in GPU memory: BGZF block index on the GPU, nvCOMP batched deflate (low-level C API through ctypes), and records walked in parallel between the BAI's linear-index starts. The bytes never leave the GPU. The reference uses the same definition in the standard library and numpy. It is checked against brute force, and the BAI starts against a real BAM prefix. The GPU path has not run yet. `nvidia-libnvcomp-cu<N>` joins the path-tools lists.

@@ -388,10 +388,20 @@ step_idle98() {
     }
     i98_idle() { ((n < upto)) || return 0; log "idle98: idle ${1}s"; sleep "$1"; }
     start_proxies "$PROXY_ARGS" "i98a$tag" "FI_LOG_LEVEL=info FI_LOG_PROV=efa"
+    # IDLE98_REPS=N (#137): serve0, then N served-then-idle arms in a row, each after an idle of L;
+    # each arm is also the next one's "served". That gives N trials of the #98 condition per run
+    # (10 per condition gives P(0 of 10 | p = 1/3) of about 0.017), instead of the fixed 3-arm pattern.
+    if (( ${IDLE98_REPS:-0} > 0 )); then
+        upto=$(( IDLE98_REPS + 1 ))
+        i98_arm serve0
+        local k
+        for ((k = 1; k <= IDLE98_REPS; k++)); do i98_idle "$L"; i98_arm "A$k-served-idle"; done
+    else
     i98_arm serve0; i98_idle "$L"; i98_arm A1-served-idle; i98_arm control; i98_idle "$L"; i98_arm A2-served-idle
     ((n < upto)) && start_proxies "$PROXY_ARGS" "i98b$tag" "FI_LOG_LEVEL=info FI_LOG_PROV=efa"
     i98_idle "$L"; i98_arm B-unserved-idle
     i98_arm serve1; i98_idle "$S"; i98_arm C-served-short
+    fi
     on "$CLIENT" "grep -H 'QP enabled' /tmp/g2-idle98$tag-snap/*.stderr 2>/dev/null | sed 's/:.*qp_n: \([0-9]*\) qkey: \([0-9]*\), domain_name: \([^,]*\).*/ qpn=\1 qkey=\2 dom=\3/'" >"$OUT/idle98$tag-client-qp.txt"
     for p in "${PROXIES[@]}"; do
         on "$p" "grep -h 'QP enabled' /tmp/proxy-i98a$tag.out /tmp/proxy-i98b$tag.out 2>/dev/null | sed 's/.*qp_n: \([0-9]*\) qkey: \([0-9]*\), domain_name: \([^,]*\).*/qpn=\1 qkey=\2 dom=\3/'" | sed "s/^/$p: /"
