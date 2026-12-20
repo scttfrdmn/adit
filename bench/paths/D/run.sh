@@ -554,7 +554,7 @@ one_pass() { # one_pass <cold 1|0> <label> <threads> <task_mib> <concurrency>
     tb=$(transport_snap)
     "$PY" bench/paths/lib/gpuload.py --mode cufile --compat off --dir "$MNT" --manifest "$MANIFEST" \
         --threads "$th" --task-size-mib "$ts" --concurrency "$cc" --devices "$DEVICES" --region "$REGION" \
-        "${META[@]}" --meta "cold=$cold" --out "$OUT" | tail -1 | sed "s/^/$label /"
+        "${META[@]}" "${CONSUME_ARGS[@]}" --meta "cold=$cold" --out "$OUT" | tail -1 | sed "s/^/$label /"
     rc=${PIPESTATUS[0]}
     after=$(nvfs_read_mib)
     ta=$(transport_snap)

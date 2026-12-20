@@ -20,6 +20,10 @@ Every run opens one `adit.Window` (the same counters the Rust runners use) aroun
 Every object is then checked on the GPU (`adit.Gpu.sha256_parts` + `adit.check` against the
 manifest), and one row in `bench/schema/paths.csv` order is appended.
 
+With `--consume kmer` (R4, #24), each object whose oracle passed is then handed, still on its GPU and
+outside the window, to R4's k-mer spectrum (bench/workloads/R4/consume.py); per-object spectra go
+to `--consume-out` for bench/workloads/R4/compare.py to check across paths.
+
     python3 bench/paths/lib/gpuload.py --mode remotefile --plan plan.jsonl --meta path=B ...
 """
 
@@ -65,6 +69,9 @@ def main():
     ap.add_argument("--schema", default="bench/schema/paths.csv")
     ap.add_argument("--meta", action="append", default=[], help="k=v fixed columns")
     ap.add_argument("--out")
+    ap.add_argument("--consume", choices=["kmer"], help="workload consumer run on each verified object (R4: kmer)")
+    ap.add_argument("--consume-out", help="JSON lines, one per consumed object (default: --out with .consume.jsonl)")
+    ap.add_argument("--bai-dir", help="kmer: directory of <basename>.bai files (parallel record walk)")
     a = ap.parse_args()
 
     # KvikIO reads its configuration at import time.
@@ -183,6 +190,15 @@ def main():
             torch.as_tensor(buf, device=f"cuda:{buf.device.id}").copy_(host)
             return host.numel()
 
+    consumer = None
+    if a.consume:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "workloads", "R4"))
+        from consume import Consumer
+        meta = dict(kv.split("=", 1) for kv in a.meta)
+        dest = a.consume_out or ((a.out[:-4] if a.out and a.out.endswith(".csv") else (a.out or "gpuload")) + ".consume.jsonl")
+        consumer = Consumer(dest, a.bai_dir, {"path": meta.get("path", ""), "workload": meta.get("workload", ""),
+                                              "mode": a.mode, "commit": meta.get("commit", "")})
+
     out = open(a.out, "a", newline="") if a.out else None
     if out and out.tell() == 0:
         out.write(",".join(cols) + "\n")
@@ -239,6 +255,10 @@ def main():
                 if not ok:
                     bad += 1
                     notes.append(f"MISMATCH {o['key']} parts {badparts[:4]}")
+                elif consumer:
+                    r = consumer(o["key"], o["size"], d, b.data.ptr, run)
+                    if r is not None and not r["ok"]:
+                        print(f"consume {o['key']}: {r['error']}", file=sys.stderr)
             # Drop every reference (the loop variable `b` too) before freeing, or the next wave
             # (or run) allocates on top of this one.
             b = None
@@ -269,7 +289,7 @@ def main():
                       f"mode={a.mode};compat={a.compat};threads={a.threads or 'default'};"
                       f"task_size_mib={a.task_size_mib or 'default'};concurrency={a.concurrency};waves={len(waves)};"
                       f"devices={' '.join(map(str, devices))}",
-            "notes": "; ".join(notes + ([m["perf_note"]] if m["perf_note"] else [])),
+            "notes": "; ".join(notes + ([m["perf_note"]] if m["perf_note"] else []) + ([consumer.note()] if consumer else [])),
         })
         line = ",".join(f'"{v}"' if "," in str(v) else str(v) for v in (row[c] for c in cols))
         print(line)
