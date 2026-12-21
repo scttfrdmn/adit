@@ -54,7 +54,7 @@ curl -fsSL "https://github.com/peak/s5cmd/releases/download/v$v/s5cmd_${v}_Linux
 
 # Path C's file systems (#137): Mountpoint for Amazon S3, lith (static binary) and the fuse3 packages
 # they need, as files under tools/ for install.sh to install offline.
-LITH_VERSION=${LITH_VERSION:-v1.18.4}
+LITH_VERSION=${LITH_VERSION:-v1.19.0}
 mkdir -p "$W/tools" || fail tools
 curl -fsSL "https://s3.amazonaws.com/mountpoint-s3-release/latest/x86_64/mount-s3.deb" -o "$W/tools/mount-s3.deb" || fail mount-s3
 curl -fsSL "https://github.com/scttfrdmn/lith/releases/download/$LITH_VERSION/lith_linux_amd64" -o "$W/tools/lith" || fail lith

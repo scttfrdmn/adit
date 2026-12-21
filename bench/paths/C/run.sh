@@ -69,7 +69,7 @@ arch_go() { case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac; }
 
 # Only ever called with INSTALL=1. Sources: lith README ("Download the static binary"), Mountpoint
 # release bucket (the same URL lith's hack/devbox.sh uses, per-arch).
-LITH_VERSION=${LITH_VERSION:-v1.18.4}
+LITH_VERSION=${LITH_VERSION:-v1.19.0}
 install_tools() {
     # Offline boxes (no internet route): hack/install.sh installs these from the staged wheelhouse
     # (tools/, by hack/stage-wheels.sh); use that copy when it is there.
