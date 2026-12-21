@@ -5,16 +5,20 @@
 //! ```python
 //! import adit, cupy
 //! gpu = adit.Gpu(0)
-//! w = adit.Window("")                    # H-zero counters around the transfer
+//! fill = adit.resolve_fill_events("auto")  # law-1 core-PMU fill events for this CPU (#163)
+//! null = adit.fill_null_rate(fill, 5.0)     # fill bytes/s with nothing transferring
+//! w = adit.Window("", fill)                 # H-zero counters around the transfer
 //! ...load into a cupy array `a` ...
 //! m = w.stop()
 //! ok, composite, bad = adit.check(manifest_json, gpu.sha256_parts(a.data.ptr, a.nbytes, part))
+//! note = adit.law1_note(m["cpu_dram_fill_bytes"], m["wall_s"], null, m["page_cache_delta_bytes"],
+//!                       m["vm_pinned_kb"], m["mrs"])
 //! ```
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use adit_client::counters::Window as RWindow;
+use adit_client::counters::{self, Window as RWindow};
 use adit_client::gpu::Gpu as RGpu;
 use adit_client::nixl::ClientAgent;
 use adit_client::oracle::{ObjectManifest, composite};
@@ -77,13 +81,14 @@ struct Window(Option<RWindow>);
 #[pymethods]
 impl Window {
     #[new]
-    #[pyo3(signature = (perf_events = ""))]
-    fn new(perf_events: &str) -> Self {
-        Window(Some(RWindow::start(perf_events)))
+    #[pyo3(signature = (perf_events = "", fill_events = ""))]
+    fn new(perf_events: &str, fill_events: &str) -> Self {
+        Window(Some(RWindow::start_with(perf_events, fill_events)))
     }
 
     /// Close the window: dict of host_cpu_s, proc_cpu_s, efa_rx_bytes, host_mem_read_bytes,
-    /// host_mem_write_bytes (None where unavailable) and perf_note.
+    /// host_mem_write_bytes, perf_note, and the law-1 evidence (#163): cpu_dram_fill_bytes, wall_s,
+    /// page_cache_delta_bytes, vm_pinned_kb, mrs (`(count, bytes)`). None where unavailable.
     fn stop<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let m = self.0.take().ok_or_else(|| PyRuntimeError::new_err("window already stopped"))?.stop();
         let d = PyDict::new(py);
@@ -94,8 +99,39 @@ impl Window {
         d.set_item("host_mem_read_bytes", m.mem_read_bytes)?;
         d.set_item("host_mem_write_bytes", m.mem_write_bytes)?;
         d.set_item("perf_note", m.perf_note)?;
+        d.set_item("cpu_dram_fill_bytes", m.cpu_dram_fill_bytes)?;
+        d.set_item("wall_s", m.wall_s)?;
+        d.set_item("page_cache_delta_bytes", m.page_cache_delta_bytes)?;
+        d.set_item("vm_pinned_kb", m.vm_pinned_kb)?;
+        d.set_item("mrs", m.mrs)?;
         Ok(d)
     }
+}
+
+/// This CPU's law-1 fill events for `spec` (`auto` picks by vendor; anything else is returned as is).
+#[pyfunction]
+fn resolve_fill_events(spec: &str) -> String {
+    counters::resolve_fill_events(spec)
+}
+
+/// CPU DRAM fill bytes per second over `secs` with nothing transferring; None if unmeasurable.
+#[pyfunction]
+fn fill_null_rate(py: Python<'_>, fill_events: &str, secs: f64) -> Option<f64> {
+    py.detach(|| counters::fill_null_rate(fill_events, secs))
+}
+
+/// The law-1 notes field, with the null rate netted out over `wall_s` (#163).
+#[pyfunction]
+#[pyo3(signature = (fill, wall_s, null_bps, page_cache_delta, vm_pinned_kb, mrs))]
+fn law1_note(
+    fill: Option<u64>,
+    wall_s: f64,
+    null_bps: Option<f64>,
+    page_cache_delta: Option<i64>,
+    vm_pinned_kb: Option<u64>,
+    mrs: Option<(usize, u64)>,
+) -> String {
+    counters::law1_note(fill, wall_s, null_bps, page_cache_delta, vm_pinned_kb, mrs)
 }
 
 /// The adit client over a caller-owned device buffer.
@@ -187,5 +223,8 @@ fn adit(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Client>()?;
     m.add_function(wrap_pyfunction!(check, m)?)?;
     m.add_function(wrap_pyfunction!(py_composite, m)?)?;
+    m.add_function(wrap_pyfunction!(resolve_fill_events, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_null_rate, m)?)?;
+    m.add_function(wrap_pyfunction!(law1_note, m)?)?;
     Ok(())
 }
